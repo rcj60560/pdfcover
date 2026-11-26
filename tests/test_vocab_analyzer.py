@@ -26,21 +26,25 @@ def test_lemmatize_uses_ecdict_exchange_first(monkeypatch):
     assert lemmas == {"lurched": "lurch", "walked": "walk", "cities": "city", "the": "the", "unknownword": "unknownword"}
 
 
-def test_lemmatize_falls_back_to_nltk_when_no_ecdict(monkeypatch):
-    monkeypatch.setattr(az, "lookup_ecdict", lambda words: {})
-    lemmas = az.lemmatize(["running", "dogs"])
+def test_lemmatize_rule_fallback_when_no_ecdict():
+    lemmas = az.lemmatize(["running", "dogs", "cities", "boxes", "walked", "stopped", "class", "the"])
+    assert lemmas["running"] == "run"      # 双写去一个
     assert lemmas["dogs"] == "dog"
-    assert lemmas["running"] in ("running", "run")  # NLTK 无词性时可能保留 -ing
+    assert lemmas["cities"] == "city"      # -ies → y
+    assert lemmas["boxes"] == "box"
+    assert lemmas["walked"] == "walk"
+    assert lemmas["stopped"] == "stop"
+    assert lemmas["class"] == "class"      # -ss 不去
+    assert lemmas["the"] == "the"
 
 
 def test_analyze_counts_and_ranks():
     text = "the cat sat. the dog ran. the cat ran."
     r = az.analyze(text, ecdict={}, preheat_rank=1000)
     words = {w["lemma"]: w for w in r["words"]}
-    assert words["the"]["count"] == 3 and words["cat"]["count"] == 2 and words["run"]["count"] == 1
-    assert words["sit"]["count"] == 1  # sat → sit (NLTK v)
-    assert r["total"] == 5  # the cat sit dog run
-    assert r["tokens_total"] == 8
+    assert words["the"]["count"] == 3 and words["cat"]["count"] == 2 and words["ran"]["count"] == 2
+    assert r["total"] == 5  # the cat sat dog ran(不规则动词规则不覆盖,保持原形)
+    assert r["tokens_total"] == 9
     # 无频率数据的词 → rank None → bucket "unknown"
     assert words["cat"]["rank"] is None and words["cat"]["bucket"] == "unknown"
     # 排序:学习标签 = 未标+学习中,按 (rank 为 None 放最后, rank, -count)

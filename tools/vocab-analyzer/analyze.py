@@ -51,30 +51,41 @@ def lookup_ecdict(words: set[str], db_path: Path = _EC_DICT_PATH) -> dict[str, d
 _EX_LINK = re.compile(r"(?:^|/)0:([^/]+)")
 
 
+def _rule_lemma(t: str) -> str:
+    """纯规则兜底(不依赖 NLTK,避免其 import 时联网检查在 VPN 下挂死):
+    复数 -s/-es(不含 -ss/-us/-is)、过去式 -ed、进行式 -ing;基础形不在 ECDICT 时才用,容忍少量误还原。"""
+    if len(t) <= 3:
+        return t
+    for suf in ("ing", "ed"):
+        if t.endswith(suf) and len(t) - len(suf) >= 3:
+            stem = t[: -len(suf)]
+            if stem.endswith(stem[-1] * 2) and stem[-1] not in "lsz":   # running→run, stopped→stop
+                stem = stem[:-1]
+            elif stem.endswith("e") and suf == "ing":                    # 不存在 e+ing 的基础形
+                pass
+            elif not stem.endswith("e") and suf == "ed":                 # walked→walk(不需要)
+                pass
+            return stem
+    if t.endswith("ies") and len(t) > 4:
+        return t[:-3] + "y"                                             # cities→city
+    if t.endswith("es") and len(t) > 4:
+        return t[:-2]                                                   # boxes→box
+    if t.endswith("s") and not t.endswith(("ss", "us", "is")) and len(t) > 3:
+        return t[:-1]                                                   # cats→cat
+    return t
+
+
 def lemmatize(tokens: list[str], ecdict: dict[str, dict] | None = None) -> dict[str, str]:
-    """token → 原形。ECDICT exchange 的 0: 段优先;没有则 NLTK WordNet(名词→动词顺序);兜底自身。"""
+    """token → 原形。ECDICT exchange 的 0: 段优先;ECDICT 没有该词形才用规则兜底。"""
     ecdict = ecdict if ecdict is not None else {}
     out: dict[str, str] = {}
-    need_nltk = []
     for t in tokens:
         entry = ecdict.get(t)
         if entry:
             m = _EX_LINK.search(entry.get("exchange", ""))
             out[t] = m.group(1) if m else t
         else:
-            need_nltk.append(t)
-    if need_nltk:
-        try:
-            from nltk.stem import WordNetLemmatizer
-            wl = WordNetLemmatizer()
-            for t in need_nltk:
-                n = wl.lemmatize(t, "n")
-                v = wl.lemmatize(t, "v")
-                # 两个词性都试:哪个变化了取哪个;都没变保留原词
-                out[t] = n if n != t else (v if v != t else t)
-        except Exception:
-            for t in need_nltk:
-                out[t] = t
+            out[t] = _rule_lemma(t)
     return out
 
 
