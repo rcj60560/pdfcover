@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>词频分析 · 学习筛选</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">📚 词频分析</div>
+  <div class="topbar-right">
+    <span class="stat-pill known" title="已认识">✓ <b id="c-known">0</b></span>
+    <span class="stat-pill learning" title="学习中">📖 <b id="c-learning">0</b></span>
+    <span class="stat-pill skipped" title="已忽略">⊘ <b id="c-skipped">0</b></span>
+    <span class="stat-pill total" title="总词数">/ <b id="c-total">0</b></span>
+    <button id="btn-back" class="ghost" hidden>← 新文本</button>
+  </div>
+</header>
+
+<!-- 态1:贴文本 -->
+<section id="input-view" class="input-view">
+  <h1>粘贴一段英文,看看哪些词值得学</h1>
+  <p class="muted">雅思真题、听力转写、文章 —— 贴进来,按全局词频排名筛出"高频但你不认识"的词。</p>
+  <textarea id="text-input" placeholder="Paste English text here…&#10;&#10;MR. JONES, of the Manor Farm, had locked the hen-houses for the night…"></textarea>
+  <div class="input-actions">
+    <button id="btn-analyze" class="primary">分析</button>
+    <label class="muted small">预热阈值(排名≤N 自动算认识):
+      <input id="preheat" type="number" min="0" max="50000" step="100" value="1000" style="width:90px"></label>
+  </div>
+  <details id="recent-wrap" class="recent" hidden>
+    <summary>最近分析过的文本</summary>
+    <div id="recent-list"></div>
+  </details>
+</section>
+
+<!-- 态2:左右分栏(模仿 LR) -->
+<main id="reader" class="reader" hidden>
+  <section class="pane-text">
+    <div id="rich-text" class="rich-text"></div>
+  </section>
+  <aside class="pane-vocab">
+    <div class="tabs" id="tabs">
+      <button data-sort="learn" class="active">学习</button>
+      <button data-sort="rank">词频排名</button>
+      <button data-sort="count">出现次数</button>
+      <button data-sort="alpha">A-Z</button>
+    </div>
+    <div id="vocab-list" class="vocab-list"></div>
+  </aside>
+</main>
+
+<!-- 点词卡片 -->
+<div id="card-backdrop" class="card-backdrop" hidden>
+  <div class="word-card" id="word-card"></div>
+</div>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -79,3 +79,6 @@ tools/vocab-review/web/vocab.json
 tmp/
 output/
 *.bundle
+
+# vocab-analyzer 本地状态(手标词库/设置/分析过的文本)
+tools/vocab-analyzer/outputs/
