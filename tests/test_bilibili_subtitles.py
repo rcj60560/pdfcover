@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 import importlib.util
+import subprocess
 import threading
 from io import BytesIO
 from pathlib import Path
@@ -1073,6 +1074,63 @@ def test_build_align_prompt_contains_blocks_and_rules():
     assert "Hello there." in prompt and "Bye now." in prompt
     assert "你好呀。再见啦。" in prompt
     assert "空一行" in prompt  # 输出格式规则必须在提示里
+
+
+def test_build_command_pins_low_effort_so_headless_run_ignores_global_effort(monkeypatch):
+    """无头排版显式 --effort low。
+
+    全局 effortLevel(xhigh/max)会被无头会话原样继承:GLM 把 32k 输出预算全花在"逐块推演"上,
+    Lesson B 这类长集正文还没开始就被 max_tokens 掐断(2026-11-28 008 集两次失败实录,
+    成功的集也都在 26k~30k 思考 token 的悬崖边)。机械切分不需要 xhigh。
+    """
+    import alignment_agent
+
+    monkeypatch.delenv("BILISUB_ALIGN_MODEL", raising=False)
+    monkeypatch.delenv("BILISUB_ALIGN_EFFORT", raising=False)
+    command = alignment_agent._build_command("claude")
+    assert command == ["claude", "-p", "--output-format", "text", "--effort", "low", "--model", "haiku"]
+
+    monkeypatch.setenv("BILISUB_ALIGN_EFFORT", "medium")
+    command = alignment_agent._build_command("claude")
+    assert command[command.index("--effort") + 1] == "medium"
+
+    # 置空 = 不传 --effort,完全跟随本机全局配置
+    monkeypatch.setenv("BILISUB_ALIGN_EFFORT", "")
+    command = alignment_agent._build_command("claude")
+    assert "--effort" not in command and command[-2:] == ["--model", "haiku"]
+
+
+def test_build_command_wraps_cmd_shim(monkeypatch):
+    import alignment_agent
+
+    monkeypatch.delenv("BILISUB_ALIGN_MODEL", raising=False)
+    monkeypatch.delenv("BILISUB_ALIGN_EFFORT", raising=False)
+    command = alignment_agent._build_command(r"C:\npm\claude.CMD")
+    assert command[:2] == ["cmd", "/c"] and command[2] == r"C:\npm\claude.CMD"
+    assert "--effort" in command
+
+
+def test_run_claude_align_model_less_retry_keeps_effort(monkeypatch):
+    """快档模型别名不被网关认识 → 去掉 --model 裸跑重试时,--effort 必须还在。"""
+    import alignment_agent
+
+    calls = []
+
+    def fake_run(command, prompt, timeout):
+        calls.append(command)
+        if "--model" in command:
+            return subprocess.CompletedProcess(command, 1, "", "unknown model")
+        return subprocess.CompletedProcess(command, 0, "你好呀。", "")
+
+    monkeypatch.setattr(alignment_agent, "_run", fake_run)
+    monkeypatch.setattr(alignment_agent.shutil, "which", lambda name: r"C:\npm\claude.CMD")
+    monkeypatch.delenv("BILISUB_ALIGN_MODEL", raising=False)
+    monkeypatch.delenv("BILISUB_ALIGN_EFFORT", raising=False)
+
+    assert alignment_agent.run_claude_align("prompt") == "你好呀。"
+    assert len(calls) == 2
+    assert "--model" in calls[0] and "--model" not in calls[1]
+    assert calls[1][calls[1].index("--effort") + 1] == "low"
 
 
 def test_auto_align_runs_agent_and_fills_rows(monkeypatch):

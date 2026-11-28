@@ -48,6 +48,14 @@ def _kill_process_tree(pid: int) -> None:
 
 def _build_command(executable: str) -> list[str]:
     command = [executable, "-p", "--output-format", "text"]
+    # 显式压低 effort：无头会话会原样继承全局 effortLevel（xhigh/max），GLM 会把 32k 输出预算全花在
+    # "逐块推演"上，Lesson B 这类长集正文还没开始就被 max_tokens 掐断（2026-11-28 008 集两次失败实录；
+    # 成功的集也都在 26k~30k 思考 token 的悬崖边）。机械切分用不上 xhigh。
+    # 必须排在 --model 之前：下方"去掉 --model 裸跑重试"按 --model 位置截断，effort 要留着。
+    # BILISUB_ALIGN_EFFORT 置空 = 不传，完全跟随本机配置
+    effort = os.environ.get("BILISUB_ALIGN_EFFORT", "low").strip().lower()
+    if effort:
+        command += ["--effort", effort]
     model = os.environ.get("BILISUB_ALIGN_MODEL", "haiku")  # 机械切分任务用快档，不跟全局 max 设置
     if model:
         command += ["--model", model]

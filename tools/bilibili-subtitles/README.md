@@ -51,6 +51,9 @@ python app.py
 
 > 排版（一键排版）默认用快档模型跑机械切分；可用环境变量 `BILISUB_ALIGN_MODEL`
 > 覆盖（置空则完全跟随本机默认配置）。
+> 无头会话同时显式传 `--effort low`：它会原样继承全局 `effortLevel`（xhigh/max），
+> GLM 会把 32k 输出预算全花在"逐块推演"上，Lesson B 这类长集正文还没开始就被
+> max_tokens 掐断（2026-11-28 008 集两次失败实录）。`BILISUB_ALIGN_EFFORT` 可覆盖，置空则不传。
 
 ## 直接给链接生成文件（含无字幕视频兜底）
 
