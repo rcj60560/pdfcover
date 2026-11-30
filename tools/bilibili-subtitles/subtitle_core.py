@@ -466,11 +466,34 @@ def render_srt(rows: Sequence[BilingualRow]) -> str:
     return "\n\n".join(blocks) + "\n" if blocks else ""
 
 
+_WORD_CHAR = re.compile(r"[A-Za-z0-9]")
+# 中文与全角字符:它们之间的空白是排版噪声,照旧抹掉(与英文词间空格区分开)
+_CJK_RANGE = "㐀-䶿一-鿿　-〿＀-￯"
+_CJK_GAP = re.compile(f"(?<=[{_CJK_RANGE}]) (?=[{_CJK_RANGE}])")
+
+
+def _merge_chunk(chunk: str) -> str:
+    """块内并成一行:英文单词之间的空格保留,中文之间的空白抹掉。
+
+    早先版 `"".join(chunk.split())` 连英文词间空格一起抹,"on the other hand" 进来变成
+    "ontheotherhand"——词汇表、过渡词清单、英文例句这类中英混排块全中招(2026-11-30)。
+    """
+    merged = ""
+    for line in chunk.splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line:
+            continue
+        if merged and _WORD_CHAR.match(merged[-1]) and _WORD_CHAR.match(line[0]):
+            merged += " "  # 硬换行正好断在两个英文单词之间
+        merged += line
+    return _CJK_GAP.sub("", merged)
+
+
 def split_aligned_chinese(text: str) -> list[str]:
-    """把「按字幕块空行分隔的对齐中文」拆回块列表：块内换行直接合并（中文无空格）。"""
+    """把「按字幕块空行分隔的对齐中文」拆回块列表：块内换行合并，英文词间空格保留。"""
     chunks = re.split(r"\n\s*\n", text or "")
-    joined = ["".join(chunk.split()) for chunk in chunks]
-    return [chunk for chunk in joined if chunk]
+    merged = [_merge_chunk(chunk) for chunk in chunks]
+    return [chunk for chunk in merged if chunk]
 
 
 def render_markdown(

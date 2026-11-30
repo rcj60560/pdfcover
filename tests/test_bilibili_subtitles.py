@@ -953,6 +953,30 @@ def test_split_aligned_chinese_joins_blank_line_chunks():
     assert core.split_aligned_chinese("   \n  ") == []
 
 
+def test_split_aligned_chinese_keeps_spaces_inside_english_phrases():
+    """中英混排块:英文词间空格必须留着(词汇表、过渡词清单、英文例句全是这种块)。
+
+    2026-11-30 踩坑:早先版把块内所有空白都抹掉,"on the other hand" 进来变成
+    "ontheotherhand"、"Although the weather was bad" 变 "Althoughtheweatherwasbad",
+    已上线各集里只要中文行带多词英文就全中招。
+    """
+    text = "比如 however、nevertheless、on the other hand。\n\n我不能出去玩。Although the weather was bad, she enjoyed the trip."
+    assert core.split_aligned_chinese(text) == [
+        "比如 however、nevertheless、on the other hand。",
+        "我不能出去玩。Although the weather was bad, she enjoyed the trip.",
+    ]
+
+
+def test_split_aligned_chinese_repairs_hard_wrapped_english_but_not_chinese():
+    """块内硬换行:断在两个英文单词之间补回空格;中文之间的空白照旧抹掉。"""
+    text = "比如  on the other\nhand 这样的词。\n\n我不能出去\n在院子里玩。\n\n第三  块  多空格。"
+    assert core.split_aligned_chinese(text) == [
+        "比如 on the other hand 这样的词。",
+        "我不能出去在院子里玩。",
+        "第三块多空格。",
+    ]
+
+
 def _job_with_rows(web):
     job = web.Job(video=_no_track_video())
     job.rows = [
