@@ -26,11 +26,12 @@ WORKER_GRACE_SEC = 30  # 工作进程自己会按 timeout 杀 claude,服务端�
 _PROMPT_TEMPLATE = """你是双语字幕排版器。任务：把整段中文译文按英文字幕块的断句点切分对齐。
 
 规则：
-1. 共 {count} 个英文字幕块，输出必须正好 {count} 段中文，按顺序一一对应。
+1. 共 {count} 个英文字幕块，输出必须正好 {count} 段中文，按顺序一一对应。相邻的块不得合并成一段，哪怕某块英文很短。
 2. 每段中文单独成块，块与块之间空一行；不要序号、不要解释、不要 markdown 代码块。
 3. 句中被切断的块，中文跟着同一语义点切断，跨块连读仍是完整通顺的一句。
 4. 译文以给定中文为准，只修明显硬伤（错字、换行接缝断裂、拼音转写错误），不要改写风格。
-5. 任何一段都不能为空；某块英文对应的中文极短时给几个字即可。
+5. 任何一段都不能为空；某块英文对应的中文极短时给几个字即可。译文全文都要分配到各段，一句都不能丢。
+6. 译文的最后一句必须完整落在最后一段的结尾，不得截断。输出前自查：段数正好 {count}，最后一段的结尾与译文结尾一致。
 
 英文字幕块：
 {blocks}
@@ -43,6 +44,25 @@ _PROMPT_TEMPLATE = """你是双语字幕排版器。任务：把整段中文译�
 def build_align_prompt(rows: Sequence[core.BilingualRow], chinese: str) -> str:
     blocks = "\n".join(f"[{index + 1:03d}] {row.english}" for index, row in enumerate(rows))
     return _PROMPT_TEMPLATE.format(count=len(rows), blocks=blocks, chinese=chinese.strip())
+
+
+_PUNCT_RE = re.compile(r"[\s，。、！？；：“”\"'‘’（）()…—,.!?:;\-~～·《》<>]+")
+_TAIL_CHARS = 6  # 结尾比对取译文的最后几个有效字符:少到能容忍改错字,多到能抓住截断
+
+
+def normalize_for_match(text: str) -> str:
+    return _PUNCT_RE.sub("", text or "")
+
+
+def validate_alignment(chunks: list[str], row_count: int, raw_chinese: str) -> str | None:
+    """排版结果自检:段数必须相等;最后一段必须以译文结尾收束(允许改错字,不允许截断/丢句)。有问题返回原因,否则 None。"""
+    if len(chunks) != row_count:
+        return f"模型返回 {len(chunks)} 段，当前字幕 {row_count} 条"
+    tail = normalize_for_match(raw_chinese)[-_TAIL_CHARS:]
+    if tail and tail not in normalize_for_match("".join(chunks))[-60:]:
+        return (f"最后一句被截断：译文以“…{raw_chinese.strip()[-18:]}”结尾，"
+                f"排版结果以“…{(chunks[-1] if chunks else '').strip()[-18:]}”结尾")
+    return None
 
 
 def _kill_process_tree(pid: int) -> None:

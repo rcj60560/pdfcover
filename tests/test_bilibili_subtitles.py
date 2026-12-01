@@ -1447,6 +1447,8 @@ def test_build_align_prompt_contains_blocks_and_rules():
     assert "Hello there." in prompt and "Bye now." in prompt
     assert "你好呀。再见啦。" in prompt
     assert "空一行" in prompt  # 输出格式规则必须在提示里
+    assert "最后一句必须完整落在最后一段" in prompt and "不得截断" in prompt  # 2026-12-01 用户要求
+    assert "不得合并成一段" in prompt
 
 
 def test_build_command_pins_low_effort_so_headless_run_ignores_global_effort(monkeypatch):
@@ -1692,6 +1694,48 @@ def test_align_worker_reports_missing_claude_on_stderr():
     assert result.returncode == 2 and "未找到 claude 命令" in result.stderr
 
 
+def test_validate_alignment_flags_count_mismatch_and_truncated_ending():
+    import alignment_agent
+
+    raw = "你好呀。再见啦。明天见，同学们。"
+    ok = ["你好呀。", "再见啦。", "明天见，同学们。"]
+    assert alignment_agent.validate_alignment(ok, 3, raw) is None
+    assert "模型返回 2 段，当前字幕 3 条" in alignment_agent.validate_alignment(ok[:2], 3, raw)
+    # 最后一句被截断(模型把结尾丢了) → 必须抓住
+    truncated = ["你好呀。", "再见啦。", "明天见"]
+    problem = alignment_agent.validate_alignment(truncated, 3, raw)
+    assert problem and "最后一句被截断" in problem and "明天见，同学们" in problem
+    # 改错字/标点差异不算截断(规则允许修硬伤):结尾有效字符一致即可
+    fixed = ["你好呀。", "再见啦！", "明天见，同学们。"]
+    assert alignment_agent.validate_alignment(fixed, 3, raw) is None
+    assert alignment_agent.validate_alignment(["只有一段"], 3, raw)  # 段数先报,不越界取 chunks[-1]
+
+
+def test_auto_align_retries_until_count_and_ending_match(monkeypatch):
+    """段数不对/结尾截断不立刻报错:自动重排,直到合格(最多 ALIGN_ATTEMPTS 次),失败再汇总原因。"""
+    web = _load_web()
+    monkeypatch.setattr(web, "ALIGN_ATTEMPTS", 3)
+    job_id = web.jobs.put(_job_with_rows(web))
+    outputs = iter(["你好呀。再见啦。", "你好呀。\n\n再见", "你好呀。\n\n再见啦。"])
+    calls = []
+
+    def flaky(prompt, timeout=None):
+        calls.append(1)
+        return next(outputs)
+
+    monkeypatch.setattr(web, "RUN_ALIGN", flaky)
+    response = web.app.test_client().post(f"/api/jobs/{job_id}/auto-align", json={"text": "你好呀。再见啦。"})
+    assert response.status_code == 200 and response.get_json()["count"] == 2
+    assert len(calls) == 3  # 第 1 次段数错、第 2 次结尾截断、第 3 次才合格
+    assert [row.chinese for row in web.jobs.get(job_id).rows] == ["你好呀。", "再见啦。"]
+
+    monkeypatch.setattr(web, "RUN_ALIGN", lambda prompt, timeout=None: "只有一段。")
+    failed = web.app.test_client().post(f"/api/jobs/{job_id}/auto-align", json={"text": "你好呀。再见啦。"})
+    assert failed.status_code == 400
+    assert "已自动重排 3 次" in failed.get_json()["error"]
+    assert [row.chinese for row in web.jobs.get(job_id).rows] == ["你好呀。", "再见啦。"]  # 失败不污染已有排版
+
+
 def test_auto_align_runs_agent_and_fills_rows(monkeypatch):
     """页面一键排版:调本机 claude 无头切分,段数校验后回填,响应即渲染数据。"""
     web = _load_web()
@@ -1721,9 +1765,11 @@ def test_auto_align_surfaces_count_mismatch_and_agent_error(monkeypatch):
     job_id = web.jobs.put(_job_with_rows(web))
     client = web.app.test_client()
 
-    monkeypatch.setattr(web, "RUN_ALIGN", lambda prompt, timeout=None: "只有一段。")
+    monkeypatch.setattr(web, "ALIGN_ATTEMPTS", 2)
+    attempts = []
+    monkeypatch.setattr(web, "RUN_ALIGN", lambda prompt, timeout=None: attempts.append(1) or "只有一段。")
     mismatch = client.post(f"/api/jobs/{job_id}/auto-align", json={"text": "你好呀。再见啦。"})
-    assert mismatch.status_code == 400
+    assert mismatch.status_code == 400 and len(attempts) == 2  # 自动重排到上限才报错
     assert "1" in mismatch.get_json()["error"] and "2" in mismatch.get_json()["error"]
 
     def broken(prompt, timeout=None):

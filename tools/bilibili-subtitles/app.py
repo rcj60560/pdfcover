@@ -691,9 +691,15 @@ def job_rows(job_id: str):
     return jsonify(rows=[row.public_dict() for row in job.rows], count=len(job.rows))
 
 
+ALIGN_ATTEMPTS = max(1, int(os.environ.get("BILISUB_ALIGN_ATTEMPTS", "3") or 3))  # 段数不对/结尾截断自动重排的次数
+
+
 @app.post("/api/jobs/<job_id>/auto-align")
 def auto_align(job_id: str):
-    """页面一键排版：无头 claude 切分 → 段数校验 → 回填，全程不离开页面。"""
+    """页面一键排版：无头 claude 切分 → 段数校验 → 回填，全程不离开页面。
+
+    段数不等或最后一句被截断(2026-12-01 实测约三成概率,长集更甚)不立刻报错,自动重排,最多 ALIGN_ATTEMPTS 次。
+    """
     try:
         job = _job_or_error(job_id)
     except LookupError as exc:
@@ -707,23 +713,26 @@ def auto_align(job_id: str):
         return jsonify(ok=False, error="粘贴内容为空，请先复制词典译文"), 400
     job.raw_chinese = text  # 同时留底，CC 兜底通道（align/latest）可用
     prompt = alignment_agent.build_align_prompt(rows, text)
-    try:
-        output = RUN_ALIGN(prompt)
-    except RuntimeError as exc:
-        return jsonify(ok=False, error=str(exc)), 400
-    chunks = core.split_aligned_chinese(output)
-    if len(chunks) != len(rows):
-        return jsonify(ok=False, error=(
-            f"切分段数不匹配：模型返回 {len(chunks)} 段，当前字幕 {len(rows)} 条。"
-            "请重试一次；仍失败可改用「保存，交给 Claude 排版」走对话排版。")), 400
-    job.rows = [replace(row, chinese=chunk) for row, chunk in zip(rows, chunks, strict=True)]
-    job.chinese_label = "欧路词典对照"
-    return jsonify(
-        ok=True,
-        rows=[row.public_dict() for row in job.rows],
-        count=len(job.rows),
-        notice="一键排版完成，「下载 Markdown」即为最终双语稿。",
-    )
+    problem = ""
+    for attempt in range(ALIGN_ATTEMPTS):
+        try:
+            output = RUN_ALIGN(prompt)
+        except RuntimeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        chunks = core.split_aligned_chinese(output)
+        problem = alignment_agent.validate_alignment(chunks, len(rows), text)
+        if problem is None:
+            job.rows = [replace(row, chinese=chunk) for row, chunk in zip(rows, chunks, strict=True)]
+            job.chinese_label = "欧路词典对照"
+            return jsonify(
+                ok=True,
+                rows=[row.public_dict() for row in job.rows],
+                count=len(job.rows),
+                notice="一键排版完成，「下载 Markdown」即为最终双语稿。",
+            )
+    return jsonify(ok=False, error=(
+        f"{problem}（已自动重排 {ALIGN_ATTEMPTS} 次）。请再点一次排版；"
+        "仍失败可改用「保存，交给 Claude 排版」走对话排版。")), 400
 
 
 @app.get("/api/jobs/<job_id>/download/<kind>")
