@@ -197,7 +197,7 @@ def run_align(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
 # ---- HTTP 直连(2026-12-01) ----
 # 服务进程跑过 whisper 后,它下面任何子进程都起不了 claude.exe(连 --version 都打不出一个字),工作进程也
 # 救不了。改成直接调模型网关:同一个模型、同一份提示词,输入输出与 CLI 一致,不再依赖进程能不能起来。
-API_MAX_TOKENS = 16000  # 185 块的中文约 6k token;thinking 关掉,不会被思考吃掉
+API_MAX_TOKENS = 32000  # 思考 + 正文一起算:185 块的正文约 7k,effort low 的思考约 9k,留足余量
 _MODEL_SUFFIX_RE = re.compile(r"\[\d+[mk]\]$", re.I)  # 网关的模型名不带上下文后缀,glm-5.4[1M] → glm-5.4
 
 
@@ -223,7 +223,10 @@ def run_via_api(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
     if not base or not token:
         raise RuntimeError("未配置模型网关(ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN),不能走 HTTP 排版")
     payload: dict = {
-        "model": model, "max_tokens": API_MAX_TOKENS, "thinking": {"type": "disabled"},
+        "model": model, "max_tokens": API_MAX_TOKENS,
+        # 思考不能整个关掉:关了长集(184 块)必切错段数(2026-12-01 实测 5/5 失败);用 Anthropic 的 effort 参数把
+        # 思考压到低档(与 CLI 的 --effort low 等价,同一集 184/184)。网关不认这个参数时退回"关思考"。
+        "output_config": {"effort": "low"},
         "messages": [{"role": "user", "content": prompt}],
     }
     headers = {
@@ -245,8 +248,9 @@ def run_via_api(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
     try:
         data = _post(payload)
     except _ApiHttpError as exc:
-        if exc.code == 400 and "thinking" in exc.detail.lower():  # 网关不认 thinking 参数 → 去掉重发
-            payload.pop("thinking")
+        if exc.code == 400 and "output_config" in exc.detail.lower():  # 网关不认 effort 参数 → 关掉思考重发
+            payload.pop("output_config")
+            payload["thinking"] = {"type": "disabled"}
             data = _post(payload)
         else:
             raise RuntimeError(f"模型网关返回 HTTP {exc.code}:{exc.detail}") from exc

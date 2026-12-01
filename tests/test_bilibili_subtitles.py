@@ -1636,12 +1636,13 @@ def test_run_via_api_posts_bearer_token_and_returns_text(monkeypatch):
     assert alignment_agent.run_via_api("提示词", timeout=120) == "第一块\n\n第二块"
     assert captured["url"] == "https://gw.example/api/v1/messages"
     assert captured["headers"]["Authorization"] == "Bearer tok"
-    assert captured["body"]["model"] == "glm-5.4" and captured["body"]["thinking"] == {"type": "disabled"}
+    assert captured["body"]["model"] == "glm-5.4" and captured["body"]["output_config"] == {"effort": "low"}
+    assert "thinking" not in captured["body"]  # 思考整个关掉会让长集切错段数,只压低不关闭
     assert captured["body"]["messages"] == [{"role": "user", "content": "提示词"}]
     assert captured["timeout"] == 120
 
 
-def test_run_via_api_drops_thinking_param_when_gateway_rejects_it(monkeypatch):
+def test_run_via_api_falls_back_to_disabled_thinking_when_gateway_rejects_effort(monkeypatch):
     import alignment_agent
 
     bodies = []
@@ -1649,14 +1650,14 @@ def test_run_via_api_drops_thinking_param_when_gateway_rejects_it(monkeypatch):
     def fake_urlopen(request, timeout):
         body = json.loads(request.data.decode("utf-8"))
         bodies.append(body)
-        if "thinking" in body:
-            raise HTTPError(request.full_url, 400, "Bad Request", {}, BytesIO(b'{"error":"unknown field: thinking"}'))
+        if "output_config" in body:
+            raise HTTPError(request.full_url, 400, "Bad Request", {}, BytesIO(b'{"error":"unknown field: output_config"}'))
         return _FakeApiResponse({"content": [{"type": "text", "text": "好"}], "stop_reason": "end_turn"})
 
     monkeypatch.setattr(alignment_agent, "urlopen", fake_urlopen)
     monkeypatch.setattr(alignment_agent, "load_api_config", lambda: ("https://gw.example/api", "tok", "glm-5.4"))
     assert alignment_agent.run_via_api("p") == "好"
-    assert len(bodies) == 2 and "thinking" not in bodies[1]
+    assert len(bodies) == 2 and "output_config" not in bodies[1] and bodies[1]["thinking"] == {"type": "disabled"}
 
 
 def test_run_via_api_surfaces_gateway_errors(monkeypatch):
