@@ -6,12 +6,16 @@ faster-whisper 后自己起的 claude 子进程会秒退(2026-12-01 实录),见 
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Sequence
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 import subtitle_core as core
 
@@ -145,7 +149,97 @@ def run_in_worker(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
 
 
 def run_align(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
-    """页面入口:默认走干净的工作进程;BILISUB_ALIGN_IN_PROCESS=1 时在服务进程内直调 claude(旧行为,排障用)。"""
-    if os.environ.get("BILISUB_ALIGN_IN_PROCESS", "").strip() == "1":
-        return run_claude_align(prompt, timeout)
-    return run_in_worker(prompt, timeout)
+    """页面入口:HTTP 直连优先 → claude CLI 工作进程 → 进程内直调(排障)。BILISUB_ALIGN_MODE=api|cli|inline 可强制某一条。"""
+    mode = os.environ.get("BILISUB_ALIGN_MODE", "auto").strip().lower() or "auto"
+    errors: list[str] = []
+    if mode in ("auto", "api"):
+        try:
+            return run_via_api(prompt, timeout)
+        except RuntimeError as exc:
+            errors.append(f"HTTP 直连:{exc}")
+            if mode == "api":
+                raise
+    if mode in ("auto", "cli"):
+        try:
+            return run_in_worker(prompt, timeout)
+        except RuntimeError as exc:
+            errors.append(f"claude 工作进程:{exc}")
+            if mode == "cli":
+                raise
+    if mode in ("auto", "inline") or errors:
+        try:
+            return run_claude_align(prompt, timeout)
+        except RuntimeError as exc:
+            errors.append(f"claude 进程内:{exc}")
+    raise RuntimeError(" | ".join(errors) or f"未知 BILISUB_ALIGN_MODE={mode!r}")
+
+
+# ---- HTTP 直连(2026-12-01) ----
+# 服务进程跑过 whisper 后,它下面任何子进程都起不了 claude.exe(连 --version 都打不出一个字),工作进程也
+# 救不了。改成直接调模型网关:同一个模型、同一份提示词,输入输出与 CLI 一致,不再依赖进程能不能起来。
+API_MAX_TOKENS = 16000  # 185 块的中文约 6k token;thinking 关掉,不会被思考吃掉
+_MODEL_SUFFIX_RE = re.compile(r"\[\d+[mk]\]$", re.I)  # 网关的模型名不带上下文后缀,glm-5.4[1M] → glm-5.4
+
+
+def load_api_config(settings_path: Path | None = None) -> tuple[str | None, str | None, str]:
+    """(base_url, token, model):先读环境变量,缺的再从 ~/.claude/settings.json 的 env 段补(Claude Code 自己的网关配置)。"""
+    env = dict(os.environ)
+    settings_file = settings_path or Path.home() / ".claude" / "settings.json"
+    if not (env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")) or not env.get("ANTHROPIC_BASE_URL"):
+        try:
+            for key, value in (json.loads(settings_file.read_text(encoding="utf-8")).get("env") or {}).items():
+                env.setdefault(str(key), str(value))
+        except (OSError, ValueError, AttributeError):
+            pass  # 没有 settings.json 就按环境变量算;缺配置由调用方报错
+    base = (env.get("ANTHROPIC_BASE_URL") or "").strip().rstrip("/") or None
+    token = env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY") or ""
+    model = env.get("BILISUB_ALIGN_API_MODEL") or env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") or "glm-5.4"
+    return base, token or None, _MODEL_SUFFIX_RE.sub("", model.strip())
+
+
+def run_via_api(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
+    """直接 POST 到网关的 /v1/messages(Anthropic 兼容):返回正文文本;失败给可操作提示。"""
+    base, token, model = load_api_config()
+    if not base or not token:
+        raise RuntimeError("未配置模型网关(ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN),不能走 HTTP 排版")
+    payload: dict = {
+        "model": model, "max_tokens": API_MAX_TOKENS, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    headers = {
+        "Content-Type": "application/json", "anthropic-version": "2023-06-01",
+        "Authorization": f"Bearer {token}",
+    }
+
+    def _post(body: dict) -> dict:
+        request = Request(f"{base}/v1/messages", data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+        try:
+            with urlopen(request, timeout=timeout) as response:  # noqa: S310 - 地址来自本机配置
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:200]
+            raise _ApiHttpError(exc.code, detail) from exc
+        except (URLError, OSError, TimeoutError) as exc:
+            raise RuntimeError(f"模型网关连接失败:{getattr(exc, 'reason', exc)}") from exc
+
+    try:
+        data = _post(payload)
+    except _ApiHttpError as exc:
+        if exc.code == 400 and "thinking" in exc.detail.lower():  # 网关不认 thinking 参数 → 去掉重发
+            payload.pop("thinking")
+            data = _post(payload)
+        else:
+            raise RuntimeError(f"模型网关返回 HTTP {exc.code}:{exc.detail}") from exc
+    text = "".join(part.get("text", "") for part in data.get("content") or [] if part.get("type") == "text").strip()
+    stop = data.get("stop_reason")
+    if not text:
+        raise RuntimeError(f"模型网关没有返回文本(stop_reason={stop})")
+    if stop == "max_tokens":
+        raise RuntimeError(f"模型输出被 max_tokens({API_MAX_TOKENS}) 截断")
+    return text
+
+
+class _ApiHttpError(Exception):
+    def __init__(self, code: int, detail: str) -> None:
+        super().__init__(f"HTTP {code}: {detail}")
+        self.code, self.detail = code, detail

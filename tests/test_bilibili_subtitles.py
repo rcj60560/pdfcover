@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import sys
 import types
@@ -10,6 +11,7 @@ import subprocess
 import threading
 from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -1537,17 +1539,145 @@ def test_run_in_worker_surfaces_worker_failure_and_timeout(monkeypatch):
         alignment_agent.run_in_worker("p", timeout=5)
 
 
-def test_run_align_defaults_to_worker_process(monkeypatch):
-    """页面入口默认走工作进程;BILISUB_ALIGN_IN_PROCESS=1 回到服务进程内直调(旧行为,排障用)。"""
+def test_run_align_prefers_http_then_falls_back_to_worker_and_inline(monkeypatch):
+    """入口链:HTTP 直连 → claude 工作进程 → 进程内直调;BILISUB_ALIGN_MODE 可强制某一条。"""
     import alignment_agent
 
     calls = []
+    monkeypatch.setattr(alignment_agent, "run_via_api", lambda prompt, timeout: calls.append("api") or "A")
     monkeypatch.setattr(alignment_agent, "run_in_worker", lambda prompt, timeout: calls.append("worker") or "W")
     monkeypatch.setattr(alignment_agent, "run_claude_align", lambda prompt, timeout: calls.append("inline") or "I")
-    monkeypatch.delenv("BILISUB_ALIGN_IN_PROCESS", raising=False)
-    assert alignment_agent.run_align("p") == "W" and calls == ["worker"]
-    monkeypatch.setenv("BILISUB_ALIGN_IN_PROCESS", "1")
-    assert alignment_agent.run_align("p") == "I" and calls == ["worker", "inline"]
+    monkeypatch.delenv("BILISUB_ALIGN_MODE", raising=False)
+    assert alignment_agent.run_align("p") == "A" and calls == ["api"]
+
+    def api_down(prompt, timeout):
+        calls.append("api")
+        raise RuntimeError("模型网关返回 HTTP 502")
+
+    def worker_down(prompt, timeout):
+        calls.append("worker")
+        raise RuntimeError("claude 调用失败：退出码 0")
+
+    calls.clear()
+    monkeypatch.setattr(alignment_agent, "run_via_api", api_down)
+    assert alignment_agent.run_align("p") == "W" and calls == ["api", "worker"]
+    calls.clear()
+    monkeypatch.setattr(alignment_agent, "run_in_worker", worker_down)
+    assert alignment_agent.run_align("p") == "I" and calls == ["api", "worker", "inline"]
+    calls.clear()
+    monkeypatch.setattr(alignment_agent, "run_claude_align", worker_down)
+    with pytest.raises(RuntimeError, match="502.*退出码 0"):
+        alignment_agent.run_align("p")
+
+    calls.clear()
+    monkeypatch.setenv("BILISUB_ALIGN_MODE", "cli")
+    monkeypatch.setattr(alignment_agent, "run_in_worker", lambda prompt, timeout: calls.append("worker") or "W")
+    assert alignment_agent.run_align("p") == "W" and calls == ["worker"]  # cli 模式:不碰 HTTP
+    calls.clear()
+    monkeypatch.setenv("BILISUB_ALIGN_MODE", "inline")
+    monkeypatch.setattr(alignment_agent, "run_claude_align", lambda prompt, timeout: calls.append("inline") or "I")
+    assert alignment_agent.run_align("p") == "I" and calls == ["inline"]
+
+
+def _clear_anthropic_env(monkeypatch):
+    for key in [k for k in os.environ if k.startswith("ANTHROPIC_") or k == "BILISUB_ALIGN_API_MODEL"]:
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_load_api_config_reads_env_then_settings_json(monkeypatch, tmp_path):
+    """网关配置:环境变量优先,缺的从 ~/.claude/settings.json 的 env 段补;模型名去掉 [1M] 后缀。"""
+    import alignment_agent
+
+    _clear_anthropic_env(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.example/api/")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")
+    monkeypatch.setenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", "glm-5.4[1M]")
+    assert alignment_agent.load_api_config(tmp_path / "none.json") == ("https://gw.example/api", "tok", "glm-5.4")
+
+    for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"):
+        monkeypatch.delenv(key)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://from-settings", "ANTHROPIC_AUTH_TOKEN": "st",
+                                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "m2"}}), encoding="utf-8")
+    assert alignment_agent.load_api_config(settings) == ("https://from-settings", "st", "m2")
+    assert alignment_agent.load_api_config(tmp_path / "missing.json") == (None, None, "glm-5.4")  # 都没有:base 为 None
+    monkeypatch.setenv("BILISUB_ALIGN_API_MODEL", "override")
+    assert alignment_agent.load_api_config(settings)[2] == "override"
+
+
+class _FakeApiResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return json.dumps(self._payload).encode("utf-8")
+
+
+def test_run_via_api_posts_bearer_token_and_returns_text(monkeypatch):
+    import alignment_agent
+
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured.update(url=request.full_url, headers=dict(request.header_items()),
+                        body=json.loads(request.data.decode("utf-8")), timeout=timeout)
+        return _FakeApiResponse({"content": [{"type": "text", "text": "\n第一块\n\n第二块\n"}], "stop_reason": "end_turn"})
+
+    monkeypatch.setattr(alignment_agent, "urlopen", fake_urlopen)
+    monkeypatch.setattr(alignment_agent, "load_api_config", lambda: ("https://gw.example/api", "tok", "glm-5.4"))
+    assert alignment_agent.run_via_api("提示词", timeout=120) == "第一块\n\n第二块"
+    assert captured["url"] == "https://gw.example/api/v1/messages"
+    assert captured["headers"]["Authorization"] == "Bearer tok"
+    assert captured["body"]["model"] == "glm-5.4" and captured["body"]["thinking"] == {"type": "disabled"}
+    assert captured["body"]["messages"] == [{"role": "user", "content": "提示词"}]
+    assert captured["timeout"] == 120
+
+
+def test_run_via_api_drops_thinking_param_when_gateway_rejects_it(monkeypatch):
+    import alignment_agent
+
+    bodies = []
+
+    def fake_urlopen(request, timeout):
+        body = json.loads(request.data.decode("utf-8"))
+        bodies.append(body)
+        if "thinking" in body:
+            raise HTTPError(request.full_url, 400, "Bad Request", {}, BytesIO(b'{"error":"unknown field: thinking"}'))
+        return _FakeApiResponse({"content": [{"type": "text", "text": "好"}], "stop_reason": "end_turn"})
+
+    monkeypatch.setattr(alignment_agent, "urlopen", fake_urlopen)
+    monkeypatch.setattr(alignment_agent, "load_api_config", lambda: ("https://gw.example/api", "tok", "glm-5.4"))
+    assert alignment_agent.run_via_api("p") == "好"
+    assert len(bodies) == 2 and "thinking" not in bodies[1]
+
+
+def test_run_via_api_surfaces_gateway_errors(monkeypatch):
+    import alignment_agent
+
+    monkeypatch.setattr(alignment_agent, "load_api_config", lambda: ("https://gw.example/api", "tok", "glm-5.4"))
+    monkeypatch.setattr(alignment_agent, "urlopen", lambda request, timeout: (_ for _ in ()).throw(
+        HTTPError(request.full_url, 401, "Unauthorized", {}, BytesIO(b'{"error":"bad key"}'))))
+    with pytest.raises(RuntimeError, match="HTTP 401.*bad key"):
+        alignment_agent.run_via_api("p")
+
+    monkeypatch.setattr(alignment_agent, "urlopen", lambda request, timeout: (_ for _ in ()).throw(URLError("refused")))
+    with pytest.raises(RuntimeError, match="连接失败"):
+        alignment_agent.run_via_api("p")
+
+    monkeypatch.setattr(alignment_agent, "urlopen", lambda request, timeout: _FakeApiResponse(
+        {"content": [{"type": "text", "text": "半截"}], "stop_reason": "max_tokens"}))
+    with pytest.raises(RuntimeError, match="截断"):
+        alignment_agent.run_via_api("p")
+
+    monkeypatch.setattr(alignment_agent, "load_api_config", lambda: (None, None, "glm-5.4"))
+    with pytest.raises(RuntimeError, match="未配置模型网关"):
+        alignment_agent.run_via_api("p")
 
 
 def test_align_worker_reports_missing_claude_on_stderr():
