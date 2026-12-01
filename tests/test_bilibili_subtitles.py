@@ -1,7 +1,9 @@
 """B站双语字幕工具纯逻辑测试（不触网、不要求安装 yt-dlp）。"""
 from __future__ import annotations
 
+import copy
 import sys
+import types
 import importlib.util
 import subprocess
 import threading
@@ -159,6 +161,8 @@ def _install_fake_whisper(monkeypatch):
     fake = types.ModuleType("faster_whisper")
     fake.WhisperModel = FakeWhisperModel
     monkeypatch.setitem(sys.modules, "faster_whisper", fake)
+    import direct_generate
+    monkeypatch.setattr(direct_generate, "_MODEL_CACHE", {})  # 模型按名缓存,测试间不串
     return calls
 
 
@@ -175,22 +179,42 @@ def test_transcribe_audio_sends_generic_prompt_and_logs_progress(monkeypatch, tm
     assert any("识别完成" in line for line in logs)
 
 
+def test_transcribe_audio_reuses_loaded_model_between_calls(monkeypatch, tmp_path):
+    """批量 24 集不该每集重载模型:同名模型第二次直接复用。"""
+    _install_fake_whisper(monkeypatch)
+    logs = []
+    transcribe_audio(tmp_path / "a.m4a", "small.en", log=logs.append)
+    transcribe_audio(tmp_path / "b.m4a", "small.en", log=logs.append)
+    assert sum("加载 Whisper" in line for line in logs) == 1
+    assert sum("复用已加载" in line for line in logs) == 1
+    assert sum("识别完成" in line for line in logs) == 2
+
+
 def test_transcribe_audio_accepts_custom_prompt(monkeypatch, tmp_path):
     calls = _install_fake_whisper(monkeypatch)
     transcribe_audio(tmp_path / "a.m4a", "base.en", initial_prompt="A physics lecture.")
     assert calls["kwargs"]["initial_prompt"] == "A physics lecture."
 
 
-def test_download_audio_prefers_lowest_bitrate_stream(monkeypatch, tmp_path):
-    """转写只要音频：应选最低码率纯音频，兜底也不允许落到高清合成流。"""
+def _install_fake_ytdlp_download(monkeypatch, info, tmp_path, *, refuse_hosts=(), refusal="Recv failure"):
+    """注入假 yt_dlp:extract_info(download=False) 回 info,process_ie_result 写出 source.m4a。
+
+    refuse_hosts 里的主机会像死节点一样抛错(默认"连接被重置",refusal 可换成 404 之类)。
+    返回 (seen, captured):seen = 每次 process_ie_result 的 (主机, 是否带指纹);captured = 最后一次的下载选项。
+    """
     import types
+    from urllib.parse import urlsplit
 
-    import direct_generate
+    import cdn_mirrors
+    import extractor
 
-    captured = {}
+    seen, captured = [], {}
+    reachable = list(cdn_mirrors.MIRROR_HOSTS[:3])  # 探测结果可测:默认 ali / 08c / hw 可达
 
     class FakeYoutubeDL:
         def __init__(self, options):
+            self.options = options
+            captured.clear()
             captured.update(options)
 
         def __enter__(self):
@@ -199,22 +223,344 @@ def test_download_audio_prefers_lowest_bitrate_stream(monkeypatch, tmp_path):
         def __exit__(self, *exc):
             return False
 
-        def extract_info(self, url, download=True):
-            return {"title": "t"}
+        def extract_info(self, url, download):
+            assert download is False
+            return copy.deepcopy(info)
+
+        def process_ie_result(self, candidate, download):
+            assert download is True
+            formats = candidate.get("formats") or []
+            host = urlsplit(formats[0]["url"]).hostname if formats else None
+            seen.append((host, "impersonate" in self.options))
+            if host in refuse_hosts:
+                raise RuntimeError(f"ERROR: [download] Got error: {refusal}")
+            (tmp_path / "source.m4a").write_bytes(b"audio-bytes")
+            return candidate
 
     fake = types.ModuleType("yt_dlp")
     fake.YoutubeDL = FakeYoutubeDL
     monkeypatch.setitem(sys.modules, "yt_dlp", fake)
-    (tmp_path / "source.m4a").write_bytes(b"audio-bytes")
+    monkeypatch.setattr(extractor, "NETWORK_NEEDS_IMPERSONATION", False)
+    monkeypatch.setattr(extractor, "chrome_impersonation", lambda: ("FAKE_TARGET", "chrome146"))
+    monkeypatch.setattr(cdn_mirrors, "probe_reachable", lambda **kwargs: reachable)
+    return seen, captured
 
-    audio_path, info = direct_generate.download_audio(
-        "https://www.bilibili.com/video/BV1pgtn6NENb", tmp_path, "none")
+
+DEAD_MIRROR = "upos-sz-mirrorcos.bilivideo.com"
+SIGNED = "https://" + DEAD_MIRROR + "/upgcxcode/88/29/1-30216.m4s?e=ig8&deadline=1700000000"
+AUDIO_INFO = {
+    "title": "t",
+    "formats": [
+        {"id": "30216", "url": SIGNED, "http_headers": {"Referer": "https://www.bilibili.com/"}},
+        {"id": "30280", "url": "https://upos-sz-estgcos.bilivideo.com/88/29/1-30280.m4s?e=ig8"},
+    ],
+}
+VIDEO_URL = "https://www.bilibili.com/video/BV1pgtn6NENb"
+
+
+def test_download_audio_prefers_lowest_bitrate_stream(monkeypatch, tmp_path):
+    """转写只要音频：应选最低码率纯音频，兜底也不允许落到高清合成流。"""
+    import direct_generate
+
+    seen, captured = _install_fake_ytdlp_download(monkeypatch, {"title": "t"}, tmp_path)
+
+    audio_path, info = direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
 
     assert audio_path == tmp_path / "source.m4a" and info == {"title": "t"}
+    assert seen == [(None, False)]  # 没有 CDN 地址就不折腾镜像、不带指纹
     segments = captured["format"].split("/")
     assert segments[0].startswith("worstaudio")  # 最低码率纯音频优先
     assert "bestaudio[acodec!=none]" in segments  # 无低码率时退而求其次
     assert all(segment != "best" for segment in segments[:-1])  # 中途不许直接选高清合成流
+
+
+def test_download_audio_moves_to_reachable_mirror_when_assigned_host_is_dead(monkeypatch, tmp_path):
+    """playurl 分到的镜像不通:签名地址换到探测可达的镜像再下(签名只认路径参数不认主机),并带指纹。"""
+    import direct_generate
+
+    seen, captured = _install_fake_ytdlp_download(monkeypatch, AUDIO_INFO, tmp_path, refuse_hosts={DEAD_MIRROR})
+
+    audio_path, info = direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+
+    assert audio_path.read_bytes() == b"audio-bytes" and info == AUDIO_INFO  # 返回的是未改写的 info
+    assert seen == [("upos-sz-mirrorali.bilivideo.com", True)]  # 死主机不试,直接首个可达镜像
+    assert "impersonate" in captured
+
+
+def test_download_audio_keeps_assigned_host_when_it_is_reachable(monkeypatch, tmp_path):
+    import cdn_mirrors
+    import direct_generate
+
+    seen, _ = _install_fake_ytdlp_download(monkeypatch, AUDIO_INFO, tmp_path)
+    monkeypatch.setattr(cdn_mirrors, "probe_reachable",
+                        lambda **kwargs: [DEAD_MIRROR, "upos-sz-mirrorali.bilivideo.com"])
+
+    direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+
+    assert seen == [(DEAD_MIRROR, False)]  # 原主机通就保持 B 站调度;网络没掐指纹就不带指纹
+
+
+def test_download_audio_rotates_mirrors_until_one_works(monkeypatch, tmp_path):
+    import direct_generate
+
+    seen, _ = _install_fake_ytdlp_download(
+        monkeypatch, AUDIO_INFO, tmp_path, refuse_hosts={DEAD_MIRROR, "upos-sz-mirrorali.bilivideo.com"})
+
+    direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+
+    assert [host for host, _ in seen] == ["upos-sz-mirrorali.bilivideo.com", "upos-sz-mirror08c.bilivideo.com"]
+    assert all(flag for _, flag in seen)
+
+
+def test_download_audio_gives_up_after_every_reachable_mirror_refused(monkeypatch, tmp_path):
+    import cdn_mirrors
+    import direct_generate
+
+    seen, _ = _install_fake_ytdlp_download(monkeypatch, AUDIO_INFO, tmp_path,
+                                           refuse_hosts=set(cdn_mirrors.MIRROR_HOSTS))
+    with pytest.raises(RuntimeError, match="Recv failure"):
+        direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+    assert len(seen) == len(cdn_mirrors.MIRROR_HOSTS)  # 可达的先试,探测不到的垫背也各试一次
+
+
+def test_download_audio_does_not_rotate_on_business_errors(monkeypatch, tmp_path):
+    """404(签名过期之类)换镜像也没用:立刻上抛,不把所有镜像试一遍。"""
+    import cdn_mirrors
+    import direct_generate
+
+    seen, _ = _install_fake_ytdlp_download(monkeypatch, AUDIO_INFO, tmp_path,
+                                           refuse_hosts={DEAD_MIRROR}, refusal="HTTP Error 404: Not Found")
+    monkeypatch.setattr(cdn_mirrors, "probe_reachable", lambda **kwargs: [DEAD_MIRROR])
+
+    with pytest.raises(RuntimeError, match="404"):
+        direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+    assert len(seen) == 1
+
+
+def test_download_audio_switches_to_impersonation_after_network_kill(monkeypatch, tmp_path):
+    """裸连被掐(10053)→ 记住"本网络需要指纹",之后一开始就带指纹;带指纹撞上随机重置再多试。"""
+    import types
+
+    import cdn_mirrors
+    import direct_generate
+    import extractor
+
+    monkeypatch.setattr(extractor, "NETWORK_NEEDS_IMPERSONATION", False)
+    monkeypatch.setattr(extractor, "chrome_impersonation", lambda: ("FAKE_TARGET", "chrome146"))
+    monkeypatch.setattr(extractor, "RETRY_SLEEP_SEC", 0)
+    monkeypatch.setattr(cdn_mirrors, "probe_reachable", lambda **kwargs: [])
+    attempts = []
+
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            self.impersonating = "impersonate" in options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download):
+            attempts.append(self.impersonating)
+            if len(attempts) < 3:  # 裸连被掐;第一次带指纹又撞上随机重置
+                raise RuntimeError(
+                    "Unable to download webpage: ('Connection aborted.', "
+                    "ConnectionAbortedError(10053, '你的主机中的软件中止了一个已建立的连接。', None, 10053, None))")
+            return {"title": "t"}
+
+        def process_ie_result(self, candidate, download):
+            (tmp_path / "source.m4a").write_bytes(b"audio-bytes")
+
+    fake = types.ModuleType("yt_dlp")
+    fake.YoutubeDL = FakeYoutubeDL
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake)
+
+    _, info = direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+
+    assert info == {"title": "t"} and attempts == [False, True, True]
+    assert extractor.NETWORK_NEEDS_IMPERSONATION is True
+
+
+def test_download_audio_raises_last_network_error_after_max_attempts(monkeypatch, tmp_path):
+    import types
+
+    import cdn_mirrors
+    import direct_generate
+    import extractor
+
+    monkeypatch.setattr(extractor, "NETWORK_NEEDS_IMPERSONATION", False)
+    monkeypatch.setattr(extractor, "chrome_impersonation", lambda: ("FAKE_TARGET", "chrome146"))
+    monkeypatch.setattr(extractor, "RETRY_SLEEP_SEC", 0)
+    monkeypatch.setattr(cdn_mirrors, "probe_reachable", lambda **kwargs: [])
+    attempts = []
+
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download):
+            attempts.append(1)
+            raise RuntimeError("ConnectionAbortedError(10053, None)")
+
+    fake = types.ModuleType("yt_dlp")
+    fake.YoutubeDL = FakeYoutubeDL
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake)
+
+    with pytest.raises(RuntimeError, match="10053"):
+        direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+    assert len(attempts) == extractor.NETWORK_ATTEMPTS
+
+
+def test_cdn_mirrors_order_hosts_keeps_reachable_original_first():
+    import cdn_mirrors
+
+    ali, octc = "upos-sz-mirrorali.bilivideo.com", "upos-sz-mirror08c.bilivideo.com"
+    dead = cdn_mirrors.order_hosts(SIGNED, [ali, octc])
+    assert dead[:2] == [ali, octc] and dead[2] == DEAD_MIRROR  # 可达镜像先试;死主机不丢,排垫背
+    assert dead[3:] == [h for h in cdn_mirrors.MIRROR_HOSTS if h not in (ali, octc, DEAD_MIRROR)]
+    alive = cdn_mirrors.order_hosts(cdn_mirrors.with_host(SIGNED, octc), [ali, octc])
+    assert alive[:2] == [octc, ali]  # 原主机通就排第一
+    assert cdn_mirrors.order_hosts(SIGNED, []) == [DEAD_MIRROR] + [  # 探测不了:原主机优先,其余按表
+        h for h in cdn_mirrors.MIRROR_HOSTS if h != DEAD_MIRROR]
+    mcdn = "https://xy123.mcdn.bilivideo.cn:4483/a.m4s?e=1"
+    assert cdn_mirrors.order_hosts(mcdn, [ali]) == ["xy123.mcdn.bilivideo.cn"]  # 非 upos 主机不碰
+    assert cdn_mirrors.order_hosts(mcdn, []) == ["xy123.mcdn.bilivideo.cn"]
+
+
+def test_cdn_mirrors_rewrite_swaps_only_upos_hosts():
+    import cdn_mirrors
+
+    info = {
+        "url": SIGNED,
+        "formats": [
+            {"id": "30216", "url": SIGNED, "http_headers": {"Referer": "https://www.bilibili.com/"}},
+            {"id": "hls", "fragment_base_url": "https://" + DEAD_MIRROR + "/c/seg-"},
+            {"id": "mcdn", "url": "https://xy123.mcdn.bilivideo.cn:4483/a.m4s?e=1"},
+        ],
+    }
+    out = cdn_mirrors.rewrite_formats(copy.deepcopy(info), "upos-sz-mirrorali.bilivideo.com")
+    assert out["url"] == "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/88/29/1-30216.m4s?e=ig8&deadline=1700000000"
+    assert out["formats"][0]["url"] == out["url"]
+    assert out["formats"][0]["http_headers"] == {"Referer": "https://www.bilibili.com/"}
+    assert out["formats"][1]["fragment_base_url"] == "https://upos-sz-mirrorali.bilivideo.com/c/seg-"
+    assert out["formats"][2]["url"] == "https://xy123.mcdn.bilivideo.cn:4483/a.m4s?e=1"  # mcdn 不是 upos 镜像
+    assert info["formats"][0]["url"] == SIGNED  # 入参原件不动(deepcopy 由调用方做)
+
+
+def test_cdn_mirrors_candidate_hosts_scan_formats():
+    import cdn_mirrors
+
+    assert cdn_mirrors.candidate_hosts(AUDIO_INFO, reachable=["upos-sz-mirrorali.bilivideo.com"])[:2] == [
+        "upos-sz-mirrorali.bilivideo.com", DEAD_MIRROR]  # 可达的在前,原主机垫背
+    assert cdn_mirrors.candidate_hosts({"formats": [{"url": "https://other.example/a.m4s"}]}, reachable=["x"]) == []
+    assert cdn_mirrors.candidate_hosts({}, reachable=[]) == []
+    assert cdn_mirrors.original_host(AUDIO_INFO) == DEAD_MIRROR
+
+
+def test_cdn_mirrors_probe_reachable_caches_until_ttl():
+    import cdn_mirrors
+
+    calls = []
+
+    def probe(host):
+        calls.append(host)
+        return "mirrorali" in host or "mirrorcos" in host
+
+    clock = {"now": 1000.0}
+    cdn_mirrors.reset_probe_cache()
+    first = cdn_mirrors.probe_reachable(probe, now=lambda: clock["now"], sleep=lambda s: None)
+    assert first == ["upos-sz-mirrorali.bilivideo.com", DEAD_MIRROR]
+    assert calls == [h for h in cdn_mirrors.MIRROR_HOSTS for _ in range(1 if h in first else 2)]  # 不通的才探第二次
+    calls.clear()
+    clock["now"] += 5
+    assert cdn_mirrors.probe_reachable(probe, now=lambda: clock["now"], sleep=lambda s: None) == first  # ttl 内不重探
+    assert calls == []
+    clock["now"] += cdn_mirrors.PROBE_TTL_SEC
+    cdn_mirrors.probe_reachable(probe, now=lambda: clock["now"], sleep=lambda s: None)
+    assert len(calls) == 6 + 4  # 过期重探:6 个镜像各一次 + 4 个不通的再探一次
+
+
+def test_cdn_mirrors_probe_reachable_treats_probe_errors_as_unreachable():
+    import cdn_mirrors
+
+    cdn_mirrors.reset_probe_cache()
+    reachable = cdn_mirrors.probe_reachable(lambda host: 1 / 0 if "cos" in host else True, sleep=lambda s: None)
+    assert DEAD_MIRROR not in reachable and "upos-sz-mirrorali.bilivideo.com" in reachable
+
+
+def test_cdn_mirrors_probe_retries_once_before_declaring_unreachable():
+    """通的镜像也会被随机重置:首探失败隔一下再探一次,两次都败才算不通。"""
+    import cdn_mirrors
+
+    cdn_mirrors.reset_probe_cache()
+    calls, sleeps = [], []
+
+    def probe(host):
+        calls.append(host)
+        return not (host == "upos-sz-mirrorali.bilivideo.com" and calls.count(host) == 1)
+
+    reachable = cdn_mirrors.probe_reachable(probe, sleep=sleeps.append)
+    assert "upos-sz-mirrorali.bilivideo.com" in reachable
+    assert calls.count("upos-sz-mirrorali.bilivideo.com") == 2 and calls.count(DEAD_MIRROR) == 1
+    assert cdn_mirrors.PROBE_RETRY_SEC in sleeps and sleeps.count(cdn_mirrors.PROBE_GAP_SEC) == len(cdn_mirrors.MIRROR_HOSTS)
+
+
+def test_chrome_impersonation_picks_newest_chrome_from_ytdlp_table(monkeypatch):
+    """指纹版本不写死:取 yt-dlp 指纹表(已按最新桌面 Chrome 优先排序)的第一项;curl_cffi 缺席返回 (None, None)。"""
+    import types
+
+    import extractor
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+
+    fake = types.ModuleType("yt_dlp.networking._curlcffi")
+    fake.CurlCFFIRH = types.SimpleNamespace(_SUPPORTED_IMPERSONATE_TARGET_MAP={
+        ImpersonateTarget("chrome", "146", "macos", "26"): "chrome146",
+        ImpersonateTarget("chrome", "142", "macos", "26"): "chrome142",
+        ImpersonateTarget("safari", "26.0", "macos", "26"): "safari260",
+    })
+    monkeypatch.setitem(sys.modules, "yt_dlp.networking._curlcffi", fake)
+    monkeypatch.setattr(extractor, "_IMPERSONATION", {})
+    target, curl_name = extractor.chrome_impersonation()
+    assert (target.client, target.version, curl_name) == ("chrome", "146", "chrome146")
+
+    monkeypatch.setattr(extractor, "_IMPERSONATION", {})
+    monkeypatch.setitem(sys.modules, "yt_dlp.networking._curlcffi", None)  # None 在 sys.modules 里 = 导入即失败
+    assert extractor.chrome_impersonation() == (None, None)
+
+
+def test_fetch_as_chrome_retries_random_resets(monkeypatch):
+    """掐指纹的网络对合法指纹也随机重置:应连试几次,并把最后的网络错误原样抛出。"""
+    import extractor
+
+    monkeypatch.setattr(extractor, "_IMPERSONATION", {})
+    monkeypatch.setattr(extractor, "chrome_impersonation", lambda: ("FAKE_TARGET", "chrome146"))
+    monkeypatch.setattr(extractor, "RETRY_SLEEP_SEC", 0)
+    calls = []
+
+    class FakeResponse:
+        status_code = 200
+        content = b"ok"
+        encoding = "utf-8"
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(url, headers, impersonate, timeout):
+        calls.append(impersonate)
+        if len(calls) < 3:
+            raise RuntimeError("Failed to perform, curl: (35) Recv failure: Connection was reset")
+        return FakeResponse()
+
+    monkeypatch.setattr(extractor, "chrome_requests", types.SimpleNamespace(get=fake_get))
+    assert extractor._fetch_as_chrome("https://api.bilibili.com/x", {"Referer": "https://www.bilibili.com/"}) == "ok"
+    assert calls == ["chrome146"] * 3
 
 
 def test_generate_rows_from_audio_downloads_transcribes_and_returns_rows(monkeypatch, tmp_path):

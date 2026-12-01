@@ -1,6 +1,8 @@
 """通过 yt-dlp 读取 B 站视频元数据与字幕；不下载视频/音频。"""
 from __future__ import annotations
 
+import subprocess
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.request import Request, urlopen
@@ -12,6 +14,11 @@ from subtitle_core import (
     normalize_bilibili_url,
     parse_subtitle_payload,
 )
+
+try:
+    from curl_cffi import requests as chrome_requests  # 掐指纹的网络的解药;没装则相关兜底自动关闭
+except ImportError:
+    chrome_requests = None  # type: ignore[assignment]
 
 
 class ExtractionError(RuntimeError):
@@ -54,6 +61,15 @@ def _first_video(info: dict[str, Any]) -> dict[str, Any]:
     return info
 
 
+# ---- 指纹/重试(2026-12-01):掐指纹的网络对合法指纹也会随机重置,且"需要指纹"一旦发现就全程带着 ----
+# 实测(HUAXI-GUEST):单请求间隔 1.5~4s 时重置率约 10~20%,连发 burst 时约 40%;yt-dlp 一次提取本身
+# 就是 5 个请求的 burst,所以按"单次尝试约四成失败"估:5 次全败约 1%,再往上有批量层的 3 次重试兜底。
+NETWORK_ATTEMPTS = 5
+RETRY_SLEEP_SEC = 2.0         # 重试间隔拉长一点:紧接着连发只会把重置率推高
+NETWORK_NEEDS_IMPERSONATION = False  # 本网络掐裸连指纹:首次被掐后置 True,后续请求一开始就带指纹
+_IMPERSONATION: dict[str, Any] = {}  # chrome_impersonation() 的进程内缓存
+
+
 def _download_subtitle(url: str, headers: dict[str, str] | None = None) -> str:
     if url.startswith("//"):
         url = "https:" + url
@@ -62,27 +78,40 @@ def _download_subtitle(url: str, headers: dict[str, str] | None = None) -> str:
         "Referer": "https://www.bilibili.com/",
         **(headers or {}),
     }
-    try:
-        request = Request(url, headers=request_headers)
-        with urlopen(request, timeout=20) as response:  # noqa: S310 - URL 来自 yt-dlp 的字幕元数据
-            raw = response.read()
-            charset = response.headers.get_content_charset() or "utf-8"
-        return raw.decode(charset, errors="replace")
-    except Exception as exc:
-        # 部分网络(如某些手机热点)会掐非最新Chrome的TLS指纹;直连失败换chrome131指纹再试
-        if not _connection_killed(str(exc)):
-            raise
-        return _fetch_as_chrome(url, request_headers)
+    if not NETWORK_NEEDS_IMPERSONATION:
+        try:
+            request = Request(url, headers=request_headers)
+            with urlopen(request, timeout=20) as response:  # noqa: S310 - URL 来自 yt-dlp 的字幕元数据
+                raw = response.read()
+                charset = response.headers.get_content_charset() or "utf-8"
+            return raw.decode(charset, errors="replace")
+        except Exception as exc:
+            # 部分网络(如某些手机热点)会掐非最新Chrome的TLS指纹;直连失败换Chrome指纹再试
+            if not _connection_killed(str(exc)):
+                raise
+            note_network_blocked()
+    return _fetch_as_chrome(url, request_headers)
 
 
-def _fetch_as_chrome(url: str, headers: dict[str, str]) -> str:
-    try:
-        from curl_cffi import requests as chrome_requests
-    except ImportError as exc:
-        raise RuntimeError("当前网络要求浏览器TLS指纹，请先 pip install curl_cffi") from exc
-    response = chrome_requests.get(url, headers=headers, impersonate="chrome131", timeout=20)
-    response.raise_for_status()
-    return response.content.decode(response.encoding or "utf-8", errors="replace")
+def _fetch_as_chrome(url: str, headers: dict[str, str], attempts: int = NETWORK_ATTEMPTS) -> str:
+    """模拟最新 Chrome 指纹请求;此类网络对合法指纹也会随机重置(2026-12-01 实测约三成),所以连试几次。"""
+    _, curl_name = chrome_impersonation()
+    if not curl_name:
+        raise RuntimeError("当前网络要求浏览器TLS指纹，请先 pip install curl_cffi")
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(RETRY_SLEEP_SEC)
+        try:
+            response = chrome_requests.get(url, headers=headers, impersonate=curl_name, timeout=20)
+            response.raise_for_status()
+            return response.content.decode(response.encoding or "utf-8", errors="replace")
+        except Exception as exc:  # noqa: BLE001 - 只有非网络类错误(HTTP 4xx/5xx)才不值得重试
+            last_error = exc
+            if not _connection_killed(str(exc)):
+                raise
+    assert last_error is not None
+    raise last_error
 
 
 def _connection_killed(message: str) -> bool:
@@ -105,14 +134,41 @@ def _connection_killed(message: str) -> bool:
 
 
 def _apply_chrome_impersonate(options: dict[str, Any]) -> bool:
-    """把 yt-dlp 选项切到 chrome131 指纹(依赖 curl_cffi);不可用时返回 False"""
-    try:
-        from curl_cffi import __version__  # noqa: F401 - 指纹模拟的实际执行者
-        from yt_dlp.networking.impersonate import ImpersonateTarget
-    except Exception:
+    """把 yt-dlp 选项切到最新 Chrome 指纹(依赖 curl_cffi);不可用时返回 False"""
+    target, _ = chrome_impersonation()
+    if target is None:
         return False
-    options["impersonate"] = ImpersonateTarget("chrome", "131")
+    options["impersonate"] = target
     return True
+
+
+def note_network_blocked() -> None:
+    global NETWORK_NEEDS_IMPERSONATION  # 进程级开关:同一网络下后续请求都省掉一次裸连尝试
+    NETWORK_NEEDS_IMPERSONATION = True
+
+
+def chrome_impersonation() -> tuple[Any, str | None]:
+    """(yt-dlp 的 ImpersonateTarget, curl_cffi 的 impersonate 名)。
+
+    指纹版本不写死:yt-dlp 的 curl_cffi 指纹表已按"最新桌面 Chrome 优先"排好序,取第一个 chrome 项
+    (2026-12 是 chrome146;此前写死的 chrome131 在 HUAXI-GUEST 网络已被一起掐掉)。
+    没装 curl_cffi 返回 (None, None)。
+    """
+    if _IMPERSONATION:
+        return _IMPERSONATION["target"], _IMPERSONATION["curl"]
+    target: Any = None
+    curl_name: str | None = None
+    try:
+        from yt_dlp.networking._curlcffi import CurlCFFIRH
+
+        table = CurlCFFIRH._SUPPORTED_IMPERSONATE_TARGET_MAP  # noqa: SLF001 - yt-dlp 没有公开的等价查询
+        target = next((item for item in table if item.client == "chrome"), None)
+        raw = table.get(target) if target is not None else None
+        curl_name = raw if isinstance(raw, str) else None  # curl_cffi<0.11 时表里是枚举,不认
+    except Exception:  # noqa: BLE001 - yt-dlp 内部结构变了就当没有指纹模拟
+        target = curl_name = None
+    _IMPERSONATION.update(target=target, curl=curl_name)
+    return target, curl_name
 
 
 def _entry_payload(entry: dict[str, Any], headers: dict[str, str]) -> tuple[str, str]:
@@ -216,28 +272,36 @@ def extract_video(url: str, cookie_browser: str = "none") -> ExtractedVideo:
         with yt_dlp.YoutubeDL(opts) as downloader:
             return downloader.extract_info(normalized_url, download=False)
 
-    try:
-        raw_info = _attempt(options)
-    except Exception as exc:
-        # 部分网络会掐非最新Chrome的TLS指纹,连接被中止时自动换chrome131指纹重试一次
-        if _connection_killed(str(exc)) and "impersonate" not in options and _apply_chrome_impersonate(options):
-            logger.warnings.append("默认连接被网络重置，已自动切换 Chrome 指纹重试")
-            try:
-                raw_info = _attempt(options)
-            except Exception as exc2:
-                # VPN/网络切换后的过渡期:DNS缓存里是旧网络的解析,刷掉再试最后一次
-                if _connection_killed(str(exc2)):
-                    import subprocess as _sp
-                    try:
-                        _sp.run(["ipconfig", "/flushdns"], capture_output=True, timeout=10)
-                        logger.warnings.append("已刷新 DNS 缓存（网络切换过渡期），再试一次")
-                        raw_info = _attempt(options)
-                    except Exception as exc3:
-                        raise ExtractionError(_friendly_error(exc3, browser)) from exc3
-                else:
-                    raise ExtractionError(_friendly_error(exc2, browser)) from exc2
-        else:
-            raise ExtractionError(_friendly_error(exc, browser)) from exc
+    if NETWORK_NEEDS_IMPERSONATION and _apply_chrome_impersonate(options):
+        logger.warnings.append("本网络会重置默认连接，已直接使用 Chrome 指纹")
+    raw_info: Any = None
+    last_error: Exception | None = None
+    flushed_dns = False
+    for attempt in range(NETWORK_ATTEMPTS):
+        if attempt:
+            time.sleep(RETRY_SLEEP_SEC)
+        try:
+            raw_info = _attempt(options)
+            break
+        except Exception as exc:
+            if not _connection_killed(str(exc)):
+                raise ExtractionError(_friendly_error(exc, browser)) from exc
+            last_error = exc
+            note_network_blocked()
+            if "impersonate" not in options and _apply_chrome_impersonate(options):
+                # 部分网络会掐非最新Chrome的TLS指纹,连接被中止时自动换Chrome指纹重试
+                logger.warnings.append("默认连接被网络重置，已自动切换 Chrome 指纹重试")
+            elif attempt == NETWORK_ATTEMPTS - 2 and not flushed_dns:
+                # VPN/网络切换后的过渡期:DNS缓存里是旧网络的解析,刷掉再试
+                flushed_dns = True
+                try:
+                    subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=10)
+                    logger.warnings.append("已刷新 DNS 缓存（网络切换过渡期），再试一次")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    if raw_info is None:
+        assert last_error is not None
+        raise ExtractionError(_friendly_error(last_error, browser)) from last_error
     if not isinstance(raw_info, dict):
         raise ExtractionError("没有读到有效的视频信息")
 

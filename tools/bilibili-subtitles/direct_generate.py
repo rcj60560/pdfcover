@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import re
 import sqlite3
@@ -18,6 +19,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 import subtitle_core as core
+import cdn_mirrors
+import extractor
 from extractor import ExtractionError, extract_video
 from xlsx_export import build_xlsx
 
@@ -433,19 +436,73 @@ def _connection_killed(message: str) -> bool:
 
 
 def _apply_chrome_impersonate(options: dict) -> bool:
-    """把 yt-dlp 选项切到 chrome131 指纹(需 curl_cffi);不可用返回 False"""
-    try:
-        from curl_cffi import __version__  # noqa: F401 - 指纹模拟的实际执行者
-        from yt_dlp.networking.impersonate import ImpersonateTarget
-    except Exception:
+    """把 yt-dlp 选项切到最新 Chrome 指纹(需 curl_cffi);不可用返回 False"""
+    target, _ = extractor.chrome_impersonation()
+    if target is None:
         return False
-    options["impersonate"] = ImpersonateTarget("chrome", "131")
+    options["impersonate"] = target
     return True
+
+
+def _node_refused(message: str) -> bool:
+    """CDN 节点拒绝的表现:连接被重置/超时,或 403 / 5xx(含 B站自定义的 567)。换个镜像值得再试。"""
+    return _connection_killed(message) or bool(re.search(r"http error (403|5\d\d)", message.lower()))
+
+
+def _extract_info(options: dict, url: str) -> dict:
+    """只提取不下载。连接被掐→记住"本网络需要指纹"并换 Chrome 指纹;带指纹后仍会被随机重置,整体再重试。"""
+    import yt_dlp
+
+    normalized = core.normalize_bilibili_url(url)
+    last_error: Exception | None = None
+    for attempt in range(extractor.NETWORK_ATTEMPTS):
+        opts = {**options, "skip_download": True}
+        if extractor.NETWORK_NEEDS_IMPERSONATION:
+            _apply_chrome_impersonate(opts)
+        try:
+            with yt_dlp.YoutubeDL(opts) as downloader:
+                return downloader.extract_info(normalized, download=False)
+        except Exception as exc:
+            if not _connection_killed(str(exc)):
+                raise
+            last_error = exc
+            extractor.note_network_blocked()  # 下一轮一开始就带指纹
+            if attempt < extractor.NETWORK_ATTEMPTS - 1:
+                time.sleep(extractor.RETRY_SLEEP_SEC)
+    assert last_error is not None
+    raise last_error
+
+
+def _download_with_mirrors(options: dict, info: dict, temp_dir: Path) -> None:
+    """用 yt-dlp 下载选中的格式;playurl 分到的镜像不通就换可达镜像重下(见 cdn_mirrors)。"""
+    import yt_dlp
+
+    _, curl_name = extractor.chrome_impersonation()
+    reachable = cdn_mirrors.probe_reachable(impersonate=curl_name)
+    original = cdn_mirrors.original_host(info)
+    hosts = cdn_mirrors.candidate_hosts(info, reachable) or [None]
+    last_error: Exception | None = None
+    for host in hosts:
+        candidate = info if host is None else cdn_mirrors.rewrite_formats(copy.deepcopy(info), host)
+        opts = dict(options)
+        if curl_name and (extractor.NETWORK_NEEDS_IMPERSONATION or host != original):
+            # 掐指纹的网络裸连必死;换主机时也带上,探测与下载走同一条能通的路
+            _apply_chrome_impersonate(opts)
+        try:
+            with yt_dlp.YoutubeDL(opts) as downloader:
+                downloader.process_ie_result(candidate, download=True)
+            return
+        except Exception as exc:
+            last_error = exc
+            if not _node_refused(str(exc)):
+                raise
+    assert last_error is not None
+    raise last_error
 
 
 def download_audio(url: str, temp_dir: Path, browser: str) -> tuple[Path, dict]:
     try:
-        import yt_dlp
+        import yt_dlp  # noqa: F401
     except ImportError as exc:
         raise RuntimeError("缺少 yt-dlp，请安装 requirements.txt") from exc
 
@@ -459,15 +516,8 @@ def download_audio(url: str, temp_dir: Path, browser: str) -> tuple[Path, dict]:
         "no_warnings": False,
         "overwrites": True,
     }
-    with yt_dlp.YoutubeDL(options) as downloader:
-        try:
-            info = downloader.extract_info(core.normalize_bilibili_url(url), download=True)
-        except Exception as exc:
-            # 链路掐TLS指纹时换chrome131重试(与extractor同思路,本模块自包含)
-            if not (_connection_killed(str(exc)) and _apply_chrome_impersonate(options)):
-                raise
-            with yt_dlp.YoutubeDL(options) as retry_downloader:
-                info = retry_downloader.extract_info(core.normalize_bilibili_url(url), download=True)
+    info = _extract_info(options, url)
+    _download_with_mirrors(options, info, temp_dir)
     if not isinstance(info, dict):
         raise RuntimeError("没有读到有效的视频信息")
     candidates = [
@@ -480,6 +530,7 @@ def download_audio(url: str, temp_dir: Path, browser: str) -> tuple[Path, dict]:
 
 
 DEFAULT_TRANSCRIBE_PROMPT = "Spoken English with clear pronunciation and complete sentences."
+_MODEL_CACHE: dict[str, object] = {}  # 同名模型只加载一次:批量 24 集每集重载纯属浪费(内存紧张时更慢)
 
 
 def transcribe_audio(
@@ -495,9 +546,14 @@ def transcribe_audio(
         raise RuntimeError("缺少 faster-whisper，请安装 requirements-whisper.txt") from exc
 
     say = log or (lambda message: print(message, flush=True))
-    threads = min(8, max(2, os.cpu_count() or 4))
-    say(f"[3/5] 加载 Whisper {model_name}（首次运行会下载模型）")
-    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads)
+    model = _MODEL_CACHE.get(model_name)
+    if model is None:
+        threads = min(8, max(2, os.cpu_count() or 4))
+        say(f"[3/5] 加载 Whisper {model_name}（首次运行会下载模型）")
+        model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads)
+        _MODEL_CACHE[model_name] = model
+    else:
+        say(f"[3/5] 复用已加载的 Whisper {model_name}")
     segments, info = model.transcribe(
         str(audio_path), language="en", task="transcribe", beam_size=5,
         vad_filter=True, condition_on_previous_text=True, word_timestamps=False,
