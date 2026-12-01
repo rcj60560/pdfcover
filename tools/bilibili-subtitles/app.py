@@ -30,7 +30,7 @@ import extractor
 TRANSCRIBE_PIPELINE = direct_generate.generate_rows_from_audio
 TRANSLATE_ROWS = direct_generate.fill_missing_languages
 TTS_SYNTHESIZE = tts_bridge.synthesize_chunks
-RUN_ALIGN = alignment_agent.run_claude_align
+RUN_ALIGN = alignment_agent.run_align  # 默认走干净的工作进程,见 alignment_agent.run_in_worker
 
 WHISPER_INSTALL_HINT = (
     "缺少语音识别依赖，请先运行：python -m pip install -r tools/bilibili-subtitles/requirements-whisper.txt"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import sys
 import types
 import importlib.util
@@ -1501,6 +1502,64 @@ def test_run_claude_align_model_less_retry_keeps_effort(monkeypatch):
     assert len(calls) == 2
     assert "--model" in calls[0] and "--model" not in calls[1]
     assert calls[1][calls[1].index("--effort") + 1] == "low"
+
+
+def test_run_in_worker_spawns_clean_process_and_returns_output(monkeypatch):
+    """排版在干净的工作进程里跑:提示词走 stdin,结果走 stdout,超时多给一段收尸时间。"""
+    import alignment_agent
+
+    seen = []
+
+    def fake_run(command, prompt, timeout):
+        seen.append((command, prompt, timeout))
+        return subprocess.CompletedProcess(command, 0, "\n第一块\n\n第二块\n", "")
+
+    monkeypatch.setattr(alignment_agent, "_run", fake_run)
+    assert alignment_agent.run_in_worker("整段提示词", timeout=300) == "第一块\n\n第二块"
+    (command, prompt, timeout), = seen
+    assert command[0] == sys.executable and command[-2:] == [str(alignment_agent.WORKER_SCRIPT), "300"]
+    assert prompt == "整段提示词" and timeout == 300 + alignment_agent.WORKER_GRACE_SEC
+
+
+def test_run_in_worker_surfaces_worker_failure_and_timeout(monkeypatch):
+    import alignment_agent
+
+    monkeypatch.setattr(alignment_agent, "_run", lambda command, prompt, timeout: subprocess.CompletedProcess(
+        command, 2, "", "claude 调用失败：退出码 0"))
+    with pytest.raises(RuntimeError, match="退出码 0"):
+        alignment_agent.run_in_worker("p")
+
+    def hang(command, prompt, timeout):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(alignment_agent, "_run", hang)
+    with pytest.raises(RuntimeError, match="排版超时"):
+        alignment_agent.run_in_worker("p", timeout=5)
+
+
+def test_run_align_defaults_to_worker_process(monkeypatch):
+    """页面入口默认走工作进程;BILISUB_ALIGN_IN_PROCESS=1 回到服务进程内直调(旧行为,排障用)。"""
+    import alignment_agent
+
+    calls = []
+    monkeypatch.setattr(alignment_agent, "run_in_worker", lambda prompt, timeout: calls.append("worker") or "W")
+    monkeypatch.setattr(alignment_agent, "run_claude_align", lambda prompt, timeout: calls.append("inline") or "I")
+    monkeypatch.delenv("BILISUB_ALIGN_IN_PROCESS", raising=False)
+    assert alignment_agent.run_align("p") == "W" and calls == ["worker"]
+    monkeypatch.setenv("BILISUB_ALIGN_IN_PROCESS", "1")
+    assert alignment_agent.run_align("p") == "I" and calls == ["worker", "inline"]
+
+
+def test_align_worker_reports_missing_claude_on_stderr():
+    """工作进程独立可跑:找不到 claude 时 stderr 给原因、退出码 2(不触网,PATH 清空即可)。"""
+    import alignment_agent
+
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PATH"}
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", str(alignment_agent.WORKER_SCRIPT), "5"], input="hi",
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=60,
+    )
+    assert result.returncode == 2 and "未找到 claude 命令" in result.stderr
 
 
 def test_auto_align_runs_agent_and_fills_rows(monkeypatch):

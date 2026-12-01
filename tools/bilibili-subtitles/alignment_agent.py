@@ -1,17 +1,23 @@
 """词典精翻的一键排版：无头调用本机 claude，把整段中文对齐到英文字幕块。
 
 流程外置于 app.py 之外，方便单测提示词构造与错误提示。
+页面入口是 run_align():默认在干净的工作进程(align_worker.py)里调 claude——服务进程跑过
+faster-whisper 后自己起的 claude 子进程会秒退(2026-12-01 实录),见 run_in_worker 的说明。
 """
 from __future__ import annotations
 
 import os
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 from typing import Sequence
 
 import subtitle_core as core
 
 ALIGN_TIMEOUT_SECONDS = 600
+WORKER_SCRIPT = Path(__file__).with_name("align_worker.py")
+WORKER_GRACE_SEC = 30  # 工作进程自己会按 timeout 杀 claude,服务端多等一会儿收它的尸
 
 _PROMPT_TEMPLATE = """你是双语字幕排版器。任务：把整段中文译文按英文字幕块的断句点切分对齐。
 
@@ -114,3 +120,32 @@ def run_claude_align(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
         hint = detail[-1] if detail else f"退出码 {result.returncode}"
         raise RuntimeError(f"claude 调用失败：{hint}")
     return output
+
+
+def run_in_worker(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
+    """在干净的工作进程(align_worker.py)里跑 run_claude_align。
+
+    2026-12-01:服务进程跑过 faster-whisper(ctranslate2 / Intel OpenMP)后,自己起的 claude 子进程会
+    1 秒就退、退出码 0、无输出(同材料在新进程 185 段照常排完,触发条件未坐实)。把 claude 调用挪到
+    这个子进程里,服务进程加载过什么都不再影响排版。工作进程失败/超时原样转成 RuntimeError。
+    """
+    command = [sys.executable, "-X", "utf8", str(WORKER_SCRIPT), str(timeout)]
+    try:
+        result = _run(command, prompt, timeout + WORKER_GRACE_SEC)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"排版超时（>{timeout} 秒），已终止进程树，可重试，或改用「保存，交给 Claude 排版」") from exc
+    except OSError as exc:
+        raise RuntimeError(f"排版工作进程启动失败：{exc}") from exc
+    output = (result.stdout or "").strip()
+    if result.returncode != 0 or not output:
+        detail = (result.stderr or "").strip().splitlines()
+        hint = detail[-1] if detail else f"退出码 {result.returncode}"
+        raise RuntimeError(f"排版失败：{hint}")
+    return output
+
+
+def run_align(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
+    """页面入口:默认走干净的工作进程;BILISUB_ALIGN_IN_PROCESS=1 时在服务进程内直调 claude(旧行为,排障用)。"""
+    if os.environ.get("BILISUB_ALIGN_IN_PROCESS", "").strip() == "1":
+        return run_claude_align(prompt, timeout)
+    return run_in_worker(prompt, timeout)
