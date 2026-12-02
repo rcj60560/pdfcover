@@ -1633,6 +1633,7 @@ def test_run_via_api_posts_bearer_token_and_returns_text(monkeypatch):
 
     monkeypatch.setattr(alignment_agent, "urlopen", fake_urlopen)
     monkeypatch.setattr(alignment_agent, "load_api_config", lambda: ("https://gw.example/api", "tok", "glm-5.4"))
+    monkeypatch.setattr(alignment_agent, "_probe_host", lambda base, timeout: None)  # 测试不触网:跳过连通性探测
     assert alignment_agent.run_via_api("提示词", timeout=120) == "第一块\n\n第二块"
     assert captured["url"] == "https://gw.example/api/v1/messages"
     assert captured["headers"]["Authorization"] == "Bearer tok"
@@ -1656,6 +1657,7 @@ def test_run_via_api_falls_back_to_disabled_thinking_when_gateway_rejects_effort
 
     monkeypatch.setattr(alignment_agent, "urlopen", fake_urlopen)
     monkeypatch.setattr(alignment_agent, "load_api_config", lambda: ("https://gw.example/api", "tok", "glm-5.4"))
+    monkeypatch.setattr(alignment_agent, "_probe_host", lambda base, timeout: None)  # 测试不触网:跳过连通性探测
     assert alignment_agent.run_via_api("p") == "好"
     assert len(bodies) == 2 and "output_config" not in bodies[1] and bodies[1]["thinking"] == {"type": "disabled"}
 
@@ -1664,6 +1666,7 @@ def test_run_via_api_surfaces_gateway_errors(monkeypatch):
     import alignment_agent
 
     monkeypatch.setattr(alignment_agent, "load_api_config", lambda: ("https://gw.example/api", "tok", "glm-5.4"))
+    monkeypatch.setattr(alignment_agent, "_probe_host", lambda base, timeout: None)  # 测试不触网:跳过连通性探测
     monkeypatch.setattr(alignment_agent, "urlopen", lambda request, timeout: (_ for _ in ()).throw(
         HTTPError(request.full_url, 401, "Unauthorized", {}, BytesIO(b'{"error":"bad key"}'))))
     with pytest.raises(RuntimeError, match="HTTP 401.*bad key"):
@@ -1680,6 +1683,62 @@ def test_run_via_api_surfaces_gateway_errors(monkeypatch):
 
     monkeypatch.setattr(alignment_agent, "load_api_config", lambda: (None, None, "glm-5.4"))
     with pytest.raises(RuntimeError, match="未配置模型网关"):
+        alignment_agent.run_via_api("p")
+
+
+def test_urlopen_bypasses_system_proxy_unless_configured(monkeypatch):
+    """默认不走系统代理:urllib 的默认 opener 会把启动时的代理设置缓存死,Clash 一关就全是 10061。"""
+    import urllib.request
+
+    import alignment_agent
+
+    captured = {}
+
+    class _Opener:
+        def open(self, request, timeout):
+            captured["timeout"] = timeout
+            return "resp"
+
+    def fake_build_opener(*handlers):
+        captured["proxies"] = handlers[0].proxies
+        return _Opener()
+
+    dead_proxy = {"https": "http://127.0.0.1:7897", "http": "http://127.0.0.1:7897"}
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: dead_proxy)
+    monkeypatch.setattr(alignment_agent, "build_opener", fake_build_opener)
+    monkeypatch.delenv("BILISUB_ALIGN_PROXY", raising=False)
+    request = alignment_agent.Request("https://gw.example/v1/messages", data=b"{}", method="POST")
+    assert alignment_agent.urlopen(request, 30) == "resp"
+    assert captured == {"proxies": {}, "timeout": 30}
+
+    monkeypatch.setenv("BILISUB_ALIGN_PROXY", "http://127.0.0.1:7897")
+    alignment_agent.urlopen(request, 5)
+    assert captured["proxies"] == dead_proxy
+
+
+def test_run_via_api_retries_when_gateway_connection_hangs(monkeypatch):
+    """连接被拒/挂死自动重试,不把一次网络抖动直接报成排版失败。"""
+    import alignment_agent
+
+    probes = []
+    calls = []
+
+    def flaky_probe(base, timeout):
+        probes.append(base)
+        if len(probes) < 3:
+            raise ConnectionRefusedError(10061, "由于目标计算机积极拒绝，无法连接。")
+
+    monkeypatch.setattr(alignment_agent, "API_RETRY_SLEEP_SEC", 0)
+    monkeypatch.setattr(alignment_agent, "_probe_host", flaky_probe)
+    monkeypatch.setattr(alignment_agent, "load_api_config", lambda: ("https://gw.example/api", "tok", "glm-5.4"))
+    monkeypatch.setattr(alignment_agent, "urlopen", lambda request, timeout: calls.append(request.full_url) or _FakeApiResponse(
+        {"content": [{"type": "text", "text": "好"}], "stop_reason": "end_turn"}))
+    assert alignment_agent.run_via_api("p") == "好"
+    assert len(probes) == 3 and len(calls) == 1
+
+    monkeypatch.setattr(alignment_agent, "_probe_host", lambda base, timeout: None)
+    monkeypatch.setattr(alignment_agent, "urlopen", lambda request, timeout: (_ for _ in ()).throw(URLError("timed out")))
+    with pytest.raises(RuntimeError, match="已重试 3 次"):
         alignment_agent.run_via_api("p")
 
 

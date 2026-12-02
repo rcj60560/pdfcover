@@ -10,12 +10,15 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Sequence
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 import subtitle_core as core
 
@@ -199,6 +202,29 @@ def run_align(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
 # 救不了。改成直接调模型网关:同一个模型、同一份提示词,输入输出与 CLI 一致,不再依赖进程能不能起来。
 API_MAX_TOKENS = 32000  # 思考 + 正文一起算:185 块的正文约 7k,effort low 的思考约 9k,留足余量
 _MODEL_SUFFIX_RE = re.compile(r"\[\d+[mk]\]$", re.I)  # 网关的模型名不带上下文后缀,glm-5.4[1M] → glm-5.4
+API_CONNECT_RETRIES = max(1, int(os.environ.get("BILISUB_ALIGN_RETRIES", "3") or 3))  # 连不上网关的重试次数
+API_CONNECT_TIMEOUT_SEC = 5  # 只用于连通性探测;真正的请求仍用调用方给的 timeout(要等模型写完)
+API_RETRY_SLEEP_SEC = 2.0
+
+
+def urlopen(request: Request, timeout: float):
+    """直连网关,不走系统代理。
+
+    urllib.request.urlopen 的默认 opener 在进程里第一次调用时就把系统代理设置缓存死了:服务启动时
+    Clash 的系统代理开着,之后 Clash 一关,之后每次请求都是 [WinError 10061](12-01、12-02 两次实录,
+    只能重启服务)。网关 open.bigmodel.cn 是国内地址,本来就不需要代理;真要走代理设
+    BILISUB_ALIGN_PROXY=http://127.0.0.1:7897。
+    """
+    proxy = os.environ.get("BILISUB_ALIGN_PROXY", "").strip()
+    handler = ProxyHandler({"http": proxy, "https": proxy} if proxy else {})
+    return build_opener(handler).open(request, timeout=timeout)
+
+
+def _probe_host(base: str, timeout: float) -> None:
+    """请求前先探一下 TCP 连通性:这个网络偶发连接挂死(握手包无应答),直接发请求会干等到 timeout。"""
+    parts = urlsplit(base)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    socket.create_connection((parts.hostname, port), timeout=timeout).close()
 
 
 def load_api_config(settings_path: Path | None = None) -> tuple[str | None, str | None, str]:
@@ -236,14 +262,20 @@ def run_via_api(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
 
     def _post(body: dict) -> dict:
         request = Request(f"{base}/v1/messages", data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-        try:
-            with urlopen(request, timeout=timeout) as response:  # noqa: S310 - 地址来自本机配置
-                return json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:200]
-            raise _ApiHttpError(exc.code, detail) from exc
-        except (URLError, OSError, TimeoutError) as exc:
-            raise RuntimeError(f"模型网关连接失败:{getattr(exc, 'reason', exc)}") from exc
+        for attempt in range(1, API_CONNECT_RETRIES + 1):
+            try:
+                _probe_host(base, API_CONNECT_TIMEOUT_SEC)
+                with urlopen(request, timeout=timeout) as response:  # noqa: S310 - 地址来自本机配置
+                    return json.loads(response.read().decode("utf-8"))
+            except HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+                raise _ApiHttpError(exc.code, detail) from exc
+            except (URLError, OSError, TimeoutError) as exc:
+                reason = getattr(exc, "reason", None) or exc
+                if attempt >= API_CONNECT_RETRIES:
+                    raise RuntimeError(f"模型网关连接失败(已重试 {attempt} 次):{reason}") from exc
+                time.sleep(API_RETRY_SLEEP_SEC)
+        raise AssertionError("unreachable")
 
     try:
         data = _post(payload)
