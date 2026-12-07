@@ -55,6 +55,40 @@ python app.py
 > GLM 会把 32k 输出预算全花在"逐块推演"上，Lesson B 这类长集正文还没开始就被
 > max_tokens 掐断（2026-11-28 008 集两次失败实录）。`BILISUB_ALIGN_EFFORT` 可覆盖，置空则不传。
 
+## 批量集落盘与排版复核（命令行）
+
+多集排好版后，不用逐集点「下载 Markdown」再拷进书目文件夹：
+
+```bash
+cd tools/bilibili-subtitles
+python episode_export.py --episodes 62-70 --dest "<书目文件夹>" [--audit-dir 目录] [--overwrite]
+```
+
+- 集号取分 P 标题里【0NN】的编号，默认从最近一个批次取任务（`--batch` 指定）；md 与页面「下载 Markdown」
+  同源，文件名 = 视频标题-双语字幕.md。已存在的文件不覆盖，重排过的集加 `--overwrite` 重下。
+- 每集落盘后体检：md 块数 = 服务端行数 = 文件头「共 N 条」，中文无空块；不过退出码 1。
+- `--audit-dir` 每集另写一份 `epo_0NN.txt`（`[i] EN …` / `   ZH …` 两行一块），供逐块审核。一键排版偶有
+  "整句提前/滞后一块"（约每 150–200 块一处，多在词汇课讲解的长句跨块处），词汇课里还可能残留词典没译的
+  英文句。审出的问题写成修复单（UTF-8 纯文本，一条一个标题行，后跟每块的新中文全文）：
+
+```text
+## recut 114-116 | EN[114] 末句的译文整句落在 ZH[114]，三块重切
+<114> 该块修改后的完整中文
+<115> 该块修改后的完整中文
+## untranslated 20-21 | 学生例句整句未译
+<20> 该块修改后的完整中文
+## missing 63 | 词典漏译，只报告不回填
+```
+
+```bash
+python alignment_fix.py <job_id> --fixes 修复单.txt            # 校验 + 新旧对照预览（默认）
+python alignment_fix.py <job_id> --fixes 修复单.txt --apply    # 回填，再拉 rows 逐块复核
+```
+
+`recut` 类要求受影响块拼接后与现文逐字符相同（只放行切口处的标点增删），改了字的不放行——补译、去重
+这类本就要改字的用别的类型名（如 `untranslated`、`dedupe`）。块号越界/重叠/留空块一律不回填。
+回填后加 `--overwrite` 重新导出，再到 subtitle-viewer `python site_sync.py push` 上站。
+
 ## 直接给链接生成文件（含无字幕视频兜底）
 
 如果不需要网页操作，可安装语音识别依赖后直接执行：
@@ -151,6 +185,8 @@ MyMemory 使用 HTTPS，单次按 UTF-8 **字节**限制切分（采用 480 字�
 | `translation_store.py` | SQLite 转写/译文缓存，以及跨进程请求节流、冷却 |
 | `translation_backends.py` | Google / MyMemory HTTP 适配、超时、额度/限流判定、UTF-8 分片 |
 | `tts_bridge.py` | 引用 text2mp3 的 tts_core：行→朗读文本、分片合成、拼接 MP3 |
+| `episode_export.py` | 批量集落盘：按集号把 md 直接下载进书目文件夹并体检，可产出逐块审核材料 |
+| `alignment_fix.py` | 排版修复单：解析、校验（重切不得改字）、预览、回填到运行中的服务 |
 | `templates/index.html` / `static/*` | 电脑端双语阅读界面与语音识别进度 |
 
-离线单测在根目录 `tests/test_bilibili_subtitles.py`；测试不访问 B 站。
+离线单测在根目录 `tests/test_bilibili_subtitles.py`；测试不访问 B 站。批量落盘与修复单的单测在 `tests/test_episode_publish.py`。

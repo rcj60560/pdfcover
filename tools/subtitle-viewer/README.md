@@ -16,6 +16,18 @@ python sync_subtitles.py [--src 目录] [--dry-run]
 线上：http://47.108.230.162/script/subtitles/
 源目录默认 config.json 的 src_root；只上传含时间戳的 md（bilibili-subtitles 生成格式）。
 
+日常只新增几集时用定点同步（全量脚本每篇一条 scp，连跑几轮会触发服务器 SSH 连接限流）：
+
+```
+python site_sync.py plan                    # 本地 vs 线上：新增 / 内容不同 / 线上有本地无
+python site_sync.py push [--dry-run]        # 只传新增或内容不同的篇目（每个书目录一条 scp）+ 全量 manifest
+python site_sync.py verify [--book 目录名]  # 线上 manifest 与本地逐条一致、每篇按公网地址取回比 sha256
+```
+
+差异判断默认把线上已有的篇目全取回比一遍 sha256：只比 manifest 查不出"在 manifest 里、磁盘上没有"的 404
+（2026-11-30 RE1 五篇、12-04 两篇旧文件都这么漏过），重排过的集 count/duration 也不变；`--new-only` 跳过。
+线上有、本地无的篇目会随 manifest 下线，脚本先停，确认后加 `--allow-remove`。
+
 ## 字幕 md 格式
 块间 `---` 分隔；每块：`00:00:08 → 00:00:14`（反引号）+ `**英文**` + 中文段落。
 无时间戳的 md 降级为静态阅读模式。
@@ -59,4 +71,5 @@ python -m cambridge.run                # 全量（22 个 Unit 合并页 → src_
 ## 测试
 node --test                       # core.js 纯逻辑
 pytest tests/test_subtitle_viewer.py
+pytest tests/test_site_sync.py             # 定点同步：差异判断 / 逐篇取回比对 / 推送命令
 pytest tests/test_cambridge_pipeline.py   # 剑桥管线纯逻辑
