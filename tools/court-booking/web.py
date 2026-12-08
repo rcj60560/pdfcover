@@ -483,7 +483,7 @@ def worker(cfg, date, accs, hours):
                 STOP.wait(0.8)
         publish(done, unknowns)
         if unknowns:
-            note = "⚠ " + "、".join(unknowns) + " 下单超时,状态待核对——去小程序「待支付」看一眼"
+            note = "、".join(unknowns) + " 下单超时,状态待核对——去小程序「待支付」看一眼"
             STATE["alarm"] = f"{STATE['alarm']};{note}" if STATE["alarm"] else note
             log(f"[ALARM] {note}")
         if STOP.is_set():

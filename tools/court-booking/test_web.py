@@ -297,4 +297,5 @@ if __name__ == "__main__":
     test_late_beyond_grace_fails()
     test_refreshed_token_used_after_swap()
     test_api_date_rules()
+    test_page_ids_exist()
     print("\n全部通过 ✓")

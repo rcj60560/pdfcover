@@ -16,8 +16,10 @@
   .card h2{font-size:15px;margin:0 0 10px}
   .target{padding:10px 14px;background:#eff6ff;border-radius:8px;font-size:15px}
   .target b{color:var(--blue)}
-  #countdown{font-size:26px;font-weight:700;color:var(--blue);
-             font-variant-numeric:tabular-nums;margin-left:8px}
+  #countdown{display:none;font-size:30px;font-weight:700;color:var(--blue);
+             font-variant-numeric:tabular-nums;text-align:center;margin:8px 0 2px}
+  #countdown.on{display:block}
+  .ord.warn{background:rgba(220,38,38,.6)}
   .tokrow{display:flex;gap:8px;align-items:center;margin-bottom:8px}
   .tokrow .nm{width:44px;font-weight:600}
   input[type=text],input[type=date],select{padding:6px 8px;border:1px solid #d1d5db;
@@ -76,6 +78,7 @@
     <h2>开抢 <span class="badge" id="phase">待机</span></h2>
     <button class="green" id="btnStart" onclick="startSnipe()">🔥 开抢</button>
     <button class="red" id="btnStop" onclick="stopSnipe()" disabled>停止</button>
+    <div id="countdown"></div>
     <div id="alarm"></div>
     <div class="hint" style="margin:8px 0 6px">固定抢早上 9–12 滑窗(9-11 锁格自动跳过,常态命中 11:00–13:00)。放场前几分钟点开抢即可,到点自动抢,响铃后各号 6 分钟内分别微信付款。日志存 logs/。</div>
     <div id="log"></div>
@@ -112,6 +115,7 @@
 let audioCtx = null, beepTimer = null, healthInfo = null, tokCount = 0;
 
 const $ = id => document.getElementById(id);
+const ymd = ms => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 const PHASE_TXT = {idle:'待机',waiting:'等待放场',polling:'轮询中',matching:'匹配下单',
   observing:'取证中',success:'成功',failed:'失败',stopped:'已停止'};
 
@@ -157,7 +161,7 @@ async function health(){
     });
     if(r.target){
       $('targetTxt').innerHTML = `下一个周末场:<b>${r.target_week} ${r.target}</b>`
-        + (r.target_day===new Date().toISOString().slice(0,10)
+        + (r.target_day===ymd(Date.now())
            ? ` · <b>今天 9:00</b> 放场,贴好 token 点开抢` : ` · ${r.target_day} 9:00 放场`);
     } else {
       $('targetTxt').textContent = '8 天内没有周末场放场日——想测试就选个具体日期';
@@ -202,8 +206,11 @@ async function startSnipe(){
   if(!confirm(`目标:${dtxt} 早上 9-12 滑窗\n`
     + `绑定:${fields.map((f,i)=>`${i==0?'主号':i==1?'小号':'号'+(i+1)}→${f}`).join(', ')}\n\n`
     + '开始抢?(放场前几分钟点即可,到点自动下单,响铃后各号6分钟内付款)')) return;
+  // "自动"时把确认框里显示的那个日期原样提交,后端不再重新选日
+  // (旧:后端收到 auto 自己再算一遍,跨过 9:00 可能把周六改成周日)
+  const submit = date==='auto' ? (healthInfo.target || 'auto') : date;
   const r = await fetch('/api/snipe',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({date, fields})});
+    body:JSON.stringify({date: submit, fields})});
   const j = await r.json();
   if(j.error) alert(j.error);
 }
@@ -223,12 +230,13 @@ async function orderNow(){
   if(!confirm(`${q.date} ${q.field} ${q.start}-${q.end} (${q.acc==0?'主号':'小号'})\n\n真实下单?(不付款6分钟自动取消)`)) return;
   const j = await (await fetch('/api/order',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify(q)})).json();
-  if(j.ok){ showWin(j.result); }
+  if(j.ok){ showOrders(j.result, true); }
   else alert(j.error||'下单失败');
 }
 
 // ---------- 状态轮询 ----------
 function fmtClock(ts){return new Date(ts*1000).toTimeString().slice(0,8)}
+let shownOrders = 0, dismissed = true;   // dismissed:用户关掉了弹层(或还没弹过)
 async function tick(){
   try{
     const s = await (await fetch('/api/state')).json();
@@ -240,24 +248,41 @@ async function tick(){
     $('serverTime').textContent = '服务器 ' + fmtClock(s.server_now);
     $('alarm').style.display = s.alarm? '':'none';
     if(s.alarm) $('alarm').textContent = '⚠ ' + s.alarm;
-    if(s.phase==='waiting' && s.trigger_at){
-      const left = s.trigger_at - s.server_now;
-      const h=Math.floor(left/3600), m=Math.floor(left%3600/60), sec=Math.floor(left%60);
-      $('countdown').textContent = (h?h+':':'') + `${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
-    } else $('countdown').textContent='';
+    // 倒计时单独兜住:它出任何问题都不能连累后面的日志和付款提醒(12-04 评审 P1 的教训)
+    try{
+      const cd = $('countdown');
+      if(s.phase==='waiting' && s.trigger_at){
+        const left = s.trigger_at - s.server_now;
+        const h=Math.floor(left/3600), m=Math.floor(left%3600/60), sec=Math.floor(left%60);
+        cd.textContent = '⏱ ' + (h?h+':':'') + `${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
+        cd.classList.add('on');
+      } else { cd.textContent=''; cd.classList.remove('on'); }
+    }catch(e){ console.error('倒计时', e); }
     const lg = $('log');
     const txt = s.log.map(l=>`[${l.t}] ${l.m}`).join('\n');
     if(lg.textContent!==txt){ lg.textContent=txt; lg.scrollTop=lg.scrollHeight; }
-    if(s.phase==='success' && s.result && s.result.orders
-       && $('overlay').style.display!=='flex') showWin(s.result);
-  }catch(e){}
+    showOrders(s.result);   // 订单一到就弹(不等全部结束):付款窗口只有 6 分钟
+  }catch(e){ console.error(e); }
   setTimeout(tick,1000);
 }
-function showWin(r){
+function showOrders(r, force){
+  const orders = (r && r.orders) || [], unknown = (r && r.unknown) || [];
+  if(orders.length < shownOrders) shownOrders = 0;   // 新一轮开抢(结果清空)后重新计数
+  if(!orders.length) return;                         // 没抢到不弹;待核对走红条报警
+  const fresh = force || orders.length > shownOrders;
+  if(dismissed && !fresh) return;                    // 用户已关掉且没有新订单:不再弹
+  $('ovList').innerHTML = orders.map(o=>
+      `<div class="ord">${o.account} · 订单 ${o.order_no} · ¥${o.pay}<br>`
+      + o.items.map(i=>`<span style="font-size:14px">${i}</span>`).join(' / ') + '</div>').join('')
+    + unknown.map(n=>`<div class="ord warn">${n} · 下单超时,状态待核对——去小程序「待支付」确认</div>`).join('');
+  if(!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)();
   $('overlay').style.display='flex';
-  $('ovList').innerHTML = (r.orders||[]).map(o=>
-    `<div class="ord">${o.account} · 订单 ${o.order_no} · ¥${o.pay}<br>`
-    + o.items.map(i=>`<span style="font-size:14px">${i}</span>`).join(' / ') + '</div>').join('');
+  if(fresh) startBeep();
+  shownOrders = orders.length; dismissed = false;
+}
+function startBeep(){
+  if(beepTimer) clearInterval(beepTimer);
+  if(!audioCtx) return;
   let n=0;
   beepTimer=setInterval(()=>{
     const o=audioCtx.createOscillator(),g=audioCtx.createGain();
@@ -268,14 +293,14 @@ function showWin(r){
     if(++n>40)clearInterval(beepTimer);
   },350);
 }
-function dismiss(){ $('overlay').style.display='none'; if(beepTimer)clearInterval(beepTimer); }
+function dismiss(){ $('overlay').style.display='none'; dismissed = true; if(beepTimer)clearInterval(beepTimer); }
 
 // ---------- init ----------
 addTokRow(); addTokRow();                    // 默认主号+小号
 $('oField').innerHTML = [...Array(12)].map((_,i)=>`<option>${i+1}#</option>`).join('');
 $('oStart').innerHTML = hourOpts(9,21); $('oStart').value='12:00';
 $('oEnd').innerHTML = hourOpts(10,22); $('oEnd').value='13:00';
-$('oDate').value = new Date(Date.now()+2*864e5).toISOString().slice(0,10);
+$('oDate').value = ymd(Date.now()+2*864e5);
 health();
 tick();
 </script>
