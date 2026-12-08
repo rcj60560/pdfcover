@@ -7,6 +7,7 @@
 以及页面:脚本里引用的元素 id 必须都在 HTML 里(#countdown 缺失曾让日志/弹层/响铃被跳过)。
 """
 import copy
+import json
 import re
 import sys
 import tempfile
@@ -20,6 +21,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).parent))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import snipe  # noqa: E402
+import test_snipe as ts  # noqa: E402
 import web  # noqa: E402
 from test_snipe import FakeWx  # noqa: E402
 
@@ -66,9 +68,10 @@ class Harness:
         web.STOP = FastStop()
         web.WORKER = None
         self.saved = (web.client_of, web.load_cfg, web.save_cfg, web.LOG_DIR, web.EVID_DIR,
-                      web.RECHECK_S, web.server_now, snipe.Wesais)
+                      web.RECHECK_S, web.server_now, snipe.Wesais, web.POST_SNAPSHOT_S)
         self.dir = Path(tempfile.mkdtemp(prefix="court-booking-test-"))
         web.LOG_DIR = web.EVID_DIR = self.dir
+        web.POST_SNAPSHOT_S = ()  # 定点快照要真等 1~30 分钟,默认关;单独的用例里打开
         web.load_cfg = lambda: copy.deepcopy(self.cfg)
         web.save_cfg = lambda cfg: None  # 绝不写真 config.json
         web.client_of = lambda cfg, acc: snipe.Wesais({"venue": cfg["venue"], "token": acc["token"]})
@@ -76,7 +79,7 @@ class Harness:
 
     def close(self):
         (web.client_of, web.load_cfg, web.save_cfg, web.LOG_DIR, web.EVID_DIR,
-         web.RECHECK_S, web.server_now, snipe.Wesais) = self.saved
+         web.RECHECK_S, web.server_now, snipe.Wesais, web.POST_SNAPSHOT_S) = self.saved
         FakeWx.reset()
 
     def start(self, date=DATE, fields=("any", "any")):
@@ -208,6 +211,8 @@ def test_late_start_within_grace_polls():
         st = h.join()
         assert st["phase"] == "success", st["log"]
         assert logged(st, "直接轮询"), "放场点刚过应记一条'直接轮询'"
+        first = json.loads(snipe.evidence_paths(h.dir, DATE)["first"].read_text(encoding="utf-8"))
+        assert first["release"]["probe"] == 2 and first["el"] > 0, (first["release"], first["el"])
     finally:
         h.close()
     print("[OK] 放场点刚过 1 分钟:宽限内直接轮询,照常抢到")
@@ -273,6 +278,111 @@ def test_api_date_rules():
     print("[OK] /api/snipe:过去日期拒绝、具体日期进等待、可停止")
 
 
+# ---------------------------------------------------------------- 取证(放场前后的矩阵 = 证据)
+
+
+def test_evidence_weekend_locked_morning():
+    """周末常态:9-11 全是 0 元已锁、11-13 有价 → 照常抢到 11:00-13:00,同时留下证据:
+    首帧(接口原始字段 + 服务器时间)、时间线、人读报告(结论:9-11 首帧全是 0 元已锁)"""
+    h = Harness(mk_cfg(("A",)))
+    try:
+        FakeWx.matrix_fn = lambda date: ts.weekend_matrix()
+        h.start()
+        st = h.join()
+        assert st["phase"] == "success", st["log"]
+        assert FakeWx.state["A"]["orders"][0][0] == ("S-1#-11:00--12:00", "S-1#-12:00--13:00")
+        paths = snipe.evidence_paths(h.dir, DATE)
+        first = json.loads(paths["first"].read_text(encoding="utf-8"))
+        assert first["slots"]["1#|09:00--10:00"] == {
+            "p": "0.00", "lock": True, "st": 206, "overdue": False, "ok": False}, first["slots"]["1#|09:00--10:00"]
+        assert first["summary"]["09:00"]["free_locked"] == 2 and first["summary"]["11:00"]["paid_open"] == 2
+        assert first["venue"] == VENUE and first["release"] is None  # 目标日早已放场 → 没有放场探测信息
+        assert re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}", first["time"]), first["time"]
+        assert first["hours"] == "09:00-12:00" and isinstance(first["clock_offset_s"], float)
+        entries = snipe.read_jsonl(paths["timeline"])
+        assert [e["tag"] for e in entries] == ["first"], entries
+        text = paths["report"].read_text(encoding="utf-8")
+        assert text.count("点段共 2 格:首帧全部是 0 元(已锁 2、未锁 0)") == 2, text
+        assert logged(st, "首帧已存") and logged(st, "报告"), st["log"][-2:]
+    finally:
+        h.close()
+    print("[OK] 取证:抢场同时留首帧原始字段 + 时间线 + 报告(9-11 全 0 元已锁)")
+
+
+def test_timeline_records_changes():
+    """抢的过程中态势变了(多放开一块 10-11 点的场)→ 时间线多一条 round,报告多一行"""
+    h = Harness(mk_cfg(("A", "B")))
+    try:
+        calls = {"n": 0}
+
+        def changing(date):
+            calls["n"] += 1
+            extra = [("1#", "10:00--11:00")] if calls["n"] >= 2 else []
+            return ts.weekend_matrix(extra_open=extra)
+
+        FakeWx.matrix_fn = changing
+        # 第一轮 B 的 6 个候选(两块场的 11-13/11-12/12-13)全被拒 → 进入第二轮
+        FakeWx.prep("B", script=[{"code": 400, "message": "已被预订"}] * 6)
+        h.start()
+        st = h.join()
+        assert st["phase"] == "success", st["log"]
+        B = FakeWx.state["B"]
+        assert B["orders"][-1][0] == ("S-1#-10:00--11:00", "S-1#-11:00--12:00", "S-1#-12:00--13:00"), B["orders"]
+        entries = snipe.read_jsonl(snipe.evidence_paths(h.dir, DATE)["timeline"])
+        assert [e["tag"] for e in entries] == ["first", "round"], [e["tag"] for e in entries]
+        assert entries[0]["summary"]["10:00"]["paid_open"] == 0 and entries[1]["summary"]["10:00"]["paid_open"] == 1
+        assert entries[1]["cells"]["1#|10:00--11:00"]["p"] == "36.00"
+    finally:
+        h.close()
+    print("[OK] 取证:态势变化进时间线(不多发请求),报告跟着多一行")
+
+
+def test_post_monitor_snapshots():
+    """抢完后的定点快照:放场后 N 秒各拍一次,时间线标 post,报告跟着更新"""
+    h = Harness(mk_cfg(("A",)))
+    try:
+        FakeWx.matrix_fn = lambda date: ts.weekend_matrix()
+        h.start()
+        h.join()
+        web.POST_SNAPSHOT_S = (0, 1)
+        base = time.time()
+        web.post_monitor(DATE, "09:00-12:00", h.cfg, base, {"probe": 3, "seconds": 0.9},
+                         lambda: web.client_of(h.cfg, h.cfg["accounts"][0]))
+        entries = snipe.read_jsonl(snipe.evidence_paths(h.dir, DATE)["timeline"])
+        assert [e["tag"] for e in entries] == ["first", "post", "post"], [e["tag"] for e in entries]
+        assert entries[1]["el"] >= 0 and entries[2]["el"] >= 1, entries[1:]
+        text = snipe.evidence_paths(h.dir, DATE)["report"].read_text(encoding="utf-8")
+        rows = [x for x in text.splitlines() if x.startswith("| ") and not x.startswith("| 服务器时间")]
+        assert len(rows) == 3, rows  # 定点快照即使态势没变也各占一行:过段时间还锁着,正是要点
+        st = web.STATE
+        assert logged(st, "放场后 1.0 秒快照"), st["log"][-2:]
+    finally:
+        h.close()
+    print("[OK] 取证:抢完后台定点续拍(1/3/5/10/15/20/30 分钟),时间线与报告同步")
+
+
+def test_post_monitor_started_after_release():
+    """走过"等待→放场"的抢场,收尾时会起后台定点快照线程"""
+    h = Harness(mk_cfg(("A",)))
+    try:
+        FakeWx.prep("A", released=False, release_after=3)
+        FakeWx.matrix_fn = lambda date: ts.weekend_matrix()
+        h.warp_clock(h.pub_day(9, 1))
+        started = []
+        orig = web.start_post_monitor
+        web.start_post_monitor = lambda *a, **k: started.append(a)
+        try:
+            h.start()
+            st = h.join()
+        finally:
+            web.start_post_monitor = orig
+        assert st["phase"] == "success" and len(started) == 1, (st["phase"], started)
+        assert started[0][0] == DATE and started[0][3] == h.pub_day(9, 0), started  # 目标日、放场时刻
+        assert started[0][4] == {"probe": 1, "seconds": 0.0}, started[0][4]  # 开轮第 1 次探测就发现放场
+    finally:
+        h.close()
+    print("[OK] 取证:抢场收尾自动起定点快照")
+
 # ---------------------------------------------------------------- 页面
 
 def test_page_ids_exist():
@@ -297,5 +407,9 @@ if __name__ == "__main__":
     test_late_beyond_grace_fails()
     test_refreshed_token_used_after_swap()
     test_api_date_rules()
+    test_evidence_weekend_locked_morning()
+    test_timeline_records_changes()
+    test_post_monitor_snapshots()
+    test_post_monitor_started_after_release()
     test_page_ids_exist()
     print("\n全部通过 ✓")

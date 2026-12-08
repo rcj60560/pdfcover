@@ -80,7 +80,7 @@
     <button class="red" id="btnStop" onclick="stopSnipe()" disabled>停止</button>
     <div id="countdown"></div>
     <div id="alarm"></div>
-    <div class="hint" style="margin:8px 0 6px">固定抢早上 9–12 滑窗(9-11 锁格自动跳过,常态命中 11:00–13:00)。放场前几分钟点开抢即可,到点自动抢,响铃后各号 6 分钟内分别微信付款。日志存 logs/。</div>
+    <div class="hint" style="margin:8px 0 6px">固定抢早上 9–12 滑窗(9-11 锁格自动跳过,常态命中 11:00–13:00)。放场前几分钟点开抢即可,到点自动抢,响铃后各号 6 分钟内分别微信付款。日志存 logs/。<br>抢的过程自动留证到 evidence\:首帧矩阵、态势时间线、给人看的「目标日-report.md」(抢完后 30 分钟内还会定点续拍),拿去反馈用。</div>
     <div id="log"></div>
   </div>
 
@@ -98,8 +98,9 @@
 
   <details>
     <summary>取证观察(不下单,回答 9-11 是不是根本没法抢)</summary>
-    <div class="hint" style="margin:6px 0">在 9 点放场<b>前</b>点开始:自动等到放场,之后 2 分钟密集快照矩阵,落盘 evidence/。
-    结束给结论——"放场即锁(内部圈场)"还是"有窗口被秒"。适合周四/周五早上 8:55 跑。</div>
+    <div class="hint" style="margin:6px 0">在 9 点放场<b>前</b>点开始:自动等到放场,之后 2 分钟密集快照矩阵,落盘 evidence/,同样出一份 report.md。
+    结束给结论——"放场即锁(内部圈场)"还是"有窗口被秒"。适合周四/周五早上 8:55 跑。<br>
+    平时不用单独跑它:开抢本身就会留证(见上)。想两边都要,用 run_observe.bat 另开一个进程,可以和网页版同时跑。</div>
     <button class="ghost" onclick="startObserve()">开始取证观察</button>
   </details>
 </div>

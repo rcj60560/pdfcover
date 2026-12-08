@@ -6,8 +6,9 @@
   expand_hours    整点区间解析(原有)
 """
 import copy
+import json
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -182,6 +183,8 @@ def test_expand_hours():
     except ValueError:
         pass
     print("[OK] expand_hours: 原有行为不变")
+
+
 # ---------------------------------------------------------------- 下单防重(2026-12-04 评审 P1)
 # 旧实现:下单超时后 with_retry 换新 request_id 再发——第一单若已成就是两单。
 # 现在 place_order:读超时=待核对不再发;连接层失败才重试,且沿用同一个 request_id。
@@ -275,6 +278,7 @@ class FakeWx(snipe.Wesais):
     date = "2099-01-03"
     state = {}
     now = None
+    matrix_fn = None  # 自定义矩阵函数 date → matrix(默认:9-10 锁、11-13 可订)
     DEFAULT = {"orders": [], "script": [], "n_matrix": 0, "n_date": 0, "alive": True,
                "released": True, "release_after": None, "on_order": None, "on_date": None}
 
@@ -286,6 +290,7 @@ class FakeWx(snipe.Wesais):
     def reset(cls):
         cls.state.clear()
         cls.now = None
+        cls.matrix_fn = None
 
     @classmethod
     def prep(cls, token, **kw):
@@ -310,6 +315,8 @@ class FakeWx(snipe.Wesais):
 
     def matrix(self, date):
         self.st["n_matrix"] += 1
+        if FakeWx.matrix_fn:
+            return FakeWx.matrix_fn(date)
         locked = {(f, t) for f in ("1#", "2#") for t in ("09:00--10:00", "10:00--11:00")}
         return mk_matrix(locked)
 
@@ -400,6 +407,143 @@ def test_cmd_check_without_mission():
     print("[OK] cmd_check: 缺 mission 不崩")
 
 
+# ---------------------------------------------------------------- 取证(放场前后的矩阵 = 证据)
+
+
+def weekend_matrix(extra_open=()):
+    """周末常态:9-11 全是 0 元已锁(内部圈场),11-13 有价可订;extra_open 里的格子额外放开"""
+    slots = {}
+    for f in ("1#", "2#"):
+        for h in range(9, 13):
+            t = f"{h:02d}:00--{h + 1:02d}:00"
+            if h <= 10:
+                slots[(f, t)] = mk_slot(f, t, price="0.00", lock=True)
+            else:
+                slots[(f, t)] = mk_slot(f, t)
+    for f, t in extra_open:
+        slots[(f, t)] = mk_slot(f, t)
+    return {"fields": ["1#", "2#"], "slots": slots}
+
+
+def _report_rows(text):
+    return [l for l in text.splitlines()
+            if l.startswith("| ") and not l.startswith("| 服务器时间")]
+
+
+def test_evidence_cells_and_summary():
+    """格子记接口原始字段;四桶小计与 0 元假窗口分桶正确"""
+    cells = snipe.matrix_cells(weekend_matrix())
+    assert cells["1#|09:00--10:00"] == {"p": "0.00", "lock": True, "st": 206,
+                                        "overdue": False, "ok": False}, cells["1#|09:00--10:00"]
+    assert cells["2#|11:00--12:00"]["ok"] is True and cells["2#|11:00--12:00"]["p"] == "36.00"
+    summ = snipe.summarize(cells, "09:00-12:00")
+    assert list(summ) == ["09:00", "10:00", "11:00", "12:00"], list(summ)
+    assert summ["09:00"] == {"paid_open": 0, "paid_taken": 0, "free_locked": 2, "free_open": 0}, summ["09:00"]
+    assert summ["11:00"]["paid_open"] == 2 and summ["12:00"]["paid_open"] == 2, summ
+    m = weekend_matrix()
+    m["slots"][("1#", "09:00--10:00")].update(is_lock=False, lock_status=0)  # 0 元假窗口
+    assert snipe.summarize(snipe.matrix_cells(m), "09:00-12:00")["09:00"]["free_open"] == 1
+    print("[OK] 取证:格子记原始字段(price/is_lock/lock_status),四桶分桶正确")
+
+
+def test_first_frame_and_report():
+    """首帧落盘带原始字段/服务器时间/四桶;报告的表和结论只由数据推出,密集相同帧并成一行"""
+    import tempfile
+    out = Path(tempfile.mkdtemp(prefix="court-booking-evidence-"))
+    paths = snipe.evidence_paths(out, FakeWx.date)
+    trig = datetime.strptime(FakeWx.date, "%Y-%m-%d").timestamp()
+    c0 = snipe.matrix_cells(weekend_matrix())
+    snipe.write_first_frame(paths["first"], FakeWx.date, "09:00-12:00", {"business_id": "1"}, c0,
+                            trig + 0.4, 0.4, {"probe": 3, "seconds": 0.9}, 0.012)
+    first = json.loads(paths["first"].read_text(encoding="utf-8"))
+    assert first["summary"]["10:00"]["free_locked"] == 2 and first["summary"]["11:00"]["paid_open"] == 2
+    assert first["release"] == {"probe": 3, "seconds": 0.9} and first["time"].endswith("00:00.400"), first
+    assert first["slots"]["1#|09:00--10:00"]["lock"] is True and first["clock_offset_s"] == 0.012
+    # 时间线:首帧 → (两条和首帧相同的密集观察帧,应被并掉) → 1 分钟后 11 点段被订光 → 30 分钟后定点快照
+    later = weekend_matrix()
+    for f in ("1#", "2#"):
+        for t in ("11:00--12:00", "12:00--13:00"):
+            later["slots"][(f, t)]["lock_status"] = 206
+    c2 = snipe.matrix_cells(later)
+    for tag, el, cells in (("first", 0.4, c0), ("observe", 1.0, c0), ("observe", 1.5, c0),
+                           ("round", 61.0, c2), ("post", 1800.0, c2)):
+        snipe.append_jsonl(paths["timeline"],
+                           snipe.timeline_entry(cells, "09:00-12:00", trig + el, el, tag))
+    venue = {"business_id": "1", "stadium_id": "2", "ground_id": "3"}
+    rp = snipe.write_report(paths["report"], FakeWx.date, "09:00-12:00", venue,
+                            snipe.read_jsonl(paths["timeline"]), {"probe": 3, "seconds": 0.9})
+    text = rp.read_text(encoding="utf-8")
+    rows = _report_rows(text)
+    assert len(rows) == 3, rows  # 首帧 / 变化 / 定点快照;两条相同的密集帧不占行
+    assert text.count("点段共 2 格:首帧全部是 0 元(已锁 2、未锁 0)") == 2, text  # 09 点、10 点各一条
+    assert "仍有 2 格是 0 元,有价可订 0 格" in text and "放场后 30.0 分钟" in text, text
+    assert text.count("首帧有价可订 2 格") == 2 and text.count("1.0 分钟)全部被订走") == 2, text
+    assert "stadium_id=2" in text and "第 3 次探测" in text
+    print("[OK] 首帧/时间线/报告:原始字段齐全,结论只由数据推出")
+
+
+class FakeClock:
+    """可拨的钟:sleep 直接推进,不真等"""
+
+    def __init__(self, start):
+        self.t = float(start)
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+def test_observe_records_evidence():
+    """取证观察跑通(此前只在真实放场时跑过、没成功过):等到放场 → 密集快照 → 结论 + 报告"""
+    import tempfile
+    pub = datetime.strptime(FakeWx.date, "%Y-%m-%d") - timedelta(days=2)
+    trig = pub.replace(hour=9).timestamp()
+    clock = FakeClock(trig - 30)  # 服务器时间 08:59:30
+    FakeWx.reset()
+    FakeWx.now = trig - 30
+    FakeWx.prep("t", released=False, release_after=3)
+    calls = {"n": 0}
+
+    def weekend_then_taken(date):
+        calls["n"] += 1
+        m = weekend_matrix()
+        if calls["n"] > 100:  # 放场后约 1 分钟起,11-13 的有价格全部被订走
+            for f in ("1#", "2#"):
+                for t in ("11:00--12:00", "12:00--13:00"):
+                    m["slots"][(f, t)]["lock_status"] = 206
+        return m
+
+    FakeWx.matrix_fn = weekend_then_taken
+    saved = snipe.Wesais, snipe.announce_success
+    snipe.Wesais = FakeWx
+    out = Path(tempfile.mkdtemp(prefix="court-booking-observe-"))
+    logs = []
+    try:
+        concl = snipe.observe({"token": "t", "venue": {"business_id": "1"}, "snipe": {"publish_hour": 9}},
+                              FakeWx.date, out_dir=out, after_seconds=120, log=logs.append,
+                              clock=clock.now, sleep=clock.sleep)
+    finally:
+        snipe.Wesais, snipe.announce_success = saved
+        FakeWx.reset()
+    assert concl["verdict"].startswith("放场即锁"), concl
+    assert concl["morning_slots"] == 4 and concl["morning_ever_bookable"] == 0, concl
+    assert concl["eleven_left_after"] == 0 and concl["probe"]["probe"] == 2, concl
+    lines = [json.loads(x) for x in
+             (out / f"{FakeWx.date}-observe.jsonl").read_text(encoding="utf-8").splitlines()]
+    kinds = [x["kind"] for x in lines]
+    assert kinds[0] == "start" and kinds[1] == "full" and kinds[-1] == "summary" and "diff" in kinds, kinds[:4]
+    assert lines[1]["slots" if "slots" in lines[1] else "cells"]["1#|09:00--10:00"]["lock"] is True
+    diff = next(x for x in lines if x["kind"] == "diff")
+    assert "2#|11:00--12:00" in diff["changes"] and diff["summary"]["11:00"]["paid_taken"] == 2, diff
+    report = (out / f"{FakeWx.date}-report.md").read_text(encoding="utf-8")
+    assert report.count("首帧全部是 0 元(已锁 2、未锁 0)") == 2, report
+    assert report.count("全部被订走") == 2, report  # 11 点、12 点两个点段
+    assert any("人读报告" in x for x in logs), logs[-3:]
+    print("[OK] 取证观察:等到放场→密集快照→结论'放场即锁'+人读报告")
+
+
 if __name__ == "__main__":
     test_next_snipe_day()
     test_windows_normal_day()
@@ -418,4 +562,7 @@ if __name__ == "__main__":
     test_cmd_snipe_ignores_stale_mission_date()
     test_cmd_snipe_timeout_stops()
     test_cmd_check_without_mission()
+    test_evidence_cells_and_summary()
+    test_first_frame_and_report()
+    test_observe_records_evidence()
     print("\n全部通过 ✓")

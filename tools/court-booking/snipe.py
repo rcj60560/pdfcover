@@ -182,6 +182,179 @@ def zone_summary(hours, matrix):
     return head
 
 
+# ---------------------------------------------------------------- 取证(放场前后的矩阵 = 证据)
+# 周末 9-11 若是"0 元 + 已锁",谁都订不了——这要拿得出去反馈。证据三件套都落 evidence/:
+#   <日期>-first-matrix.json  放场后第一份矩阵(接口原始字段)
+#   <日期>-timeline.jsonl     之后每次态势变化 + 结束后定点快照
+#   <日期>-report.md          给人看的报告(每次有新快照重写)
+# 格子状态记接口原始字段(price/is_lock/lock_status/is_overdue),ok 只是本工具的判定;
+# 时间一律用服务器时钟。纯函数、无网络:网页版、命令行、取证观察共用。
+
+BUCKET_NAMES = (("paid_open", "有价可订"), ("paid_taken", "有价已占"),
+                ("free_locked", "0元已锁"), ("free_open", "0元未锁"))
+
+
+def matrix_cells(matrix):
+    """矩阵 → {"1#|09:00--10:00": {"p", "lock", "st", "overdue", "ok"}}"""
+    return {f"{f}|{t}": {"p": s["price"], "lock": bool(s["is_lock"]),
+                        "st": s["lock_status"], "overdue": bool(s["is_overdue"]),
+                        "ok": Wesais.bookable(s)}
+            for (f, t), s in matrix["slots"].items()}
+
+
+def hours_of_range(hours):
+    """"09:00-12:00" → ["09:00", "10:00", "11:00", "12:00"](含滑窗可延的尾段那一小时)"""
+    a, b = hours.split("-")
+    return [f"{h:02d}:00" for h in range(int(a[:2]), int(b[:2]) + 1)]
+
+
+def bucket_counts(cells, hour):
+    """某个整点小时段、全部场地的四桶计数(与 zone_summary 同口径)"""
+    c = dict.fromkeys((k for k, _ in BUCKET_NAMES), 0)
+    for key, v in cells.items():
+        if key.split("|", 1)[1][:5] != hour:
+            continue
+        if v["p"] == "0.00":
+            c["free_locked" if (v["lock"] or v["st"]) else "free_open"] += 1
+        elif v["ok"]:
+            c["paid_open"] += 1
+        else:
+            c["paid_taken"] += 1
+    return c
+
+
+def summarize(cells, hours):
+    """各小时段四桶计数 {"09:00": {...}, ...}——报告的每一行就是它"""
+    return {h: bucket_counts(cells, h) for h in hours_of_range(hours)}
+
+
+def fmt_server_time(ts):
+    """服务器时间戳 → "2026-12-10 09:00:00.439\""""
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def fmt_elapsed(el):
+    if el is None:
+        return "—"
+    return f"{el:.1f} 秒" if el < 60 else f"{el / 60:.1f} 分钟"
+
+
+def timeline_entry(cells, hours, ts, el=None, tag="round"):
+    """时间线的一条:服务器时间、距放场秒数、四桶小计、全部格子的原始状态"""
+    return {"ts": round(ts, 3), "time": fmt_server_time(ts), "tag": tag,
+            "el": None if el is None else round(el, 1),
+            "summary": summarize(cells, hours), "cells": cells}
+
+
+def evidence_paths(directory, date):
+    d = Path(directory)
+    return {"first": d / f"{date}-first-matrix.json",
+            "timeline": d / f"{date}-timeline.jsonl",
+            "report": d / f"{date}-report.md"}
+
+
+def append_jsonl(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def read_jsonl(path):
+    path = Path(path)
+    out = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out
+
+
+def write_first_frame(path, date, hours, venue, cells, ts, el=None, release=None,
+                      clock_offset=0.0):
+    """放场后第一份矩阵落盘:原始字段 + 服务器时间 + 四桶小计。返回路径。"""
+    rec = {"date": date, "kind": "first-matrix", "ts": round(ts, 3),
+           "time": fmt_server_time(ts), "clock_offset_s": round(clock_offset, 3),
+           "hours": hours, "venue": dict(venue or {}), "release": release,
+           "el": None if el is None else round(el, 1),
+           "summary": summarize(cells, hours), "slots": cells}
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+    return path
+
+
+def write_report(path, date, hours, venue, entries, release=None):
+    """时间线 → 给人看的 Markdown 报告,每次有新快照重写。
+    entries = timeline_entry 列表(取证观察传不带 cells 的也行,只要有 summary)。"""
+    entries = [e for e in entries if e.get("summary")]
+    if not entries:
+        return None
+    hs = hours_of_range(hours)
+    venue = venue or {}
+    lines = [
+        f"# 球场放场取证 · {date}", "",
+        f"- 场馆:微赛 wesais,business_id={venue.get('business_id')} "
+        f"stadium_id={venue.get('stadium_id')} ground_id={venue.get('ground_id')}",
+        f"- 关注时段:{hours}(按整点格统计,一格 = 一块场地的一小时)",
+        "- 时间为服务器时钟(接口 getNowTimeStamp 校准);格子状态取自接口"
+        " /field/wxFieldBuyPlan/getList 的原始字段(price / is_lock / lock_status / is_overdue)",
+        "- 四桶:有价可订 = 有价格且可订;有价已占 = 有价格但已被订或锁;"
+        "0元已锁 / 0元未锁 = 价格 0.00 的格子(有价格与否是接口返回的,不是本工具判断的)",
+    ]
+    if release:
+        lines.append(f"- 放场探测:开轮后第 {release.get('probe')} 次探测发现目标日进入可订日期列表,"
+                     f"距开轮 {release.get('seconds')} 秒")
+    # 表格只列"有信息量"的行:首帧、每次变化、定点快照、最后一帧;密集观察里连续相同的帧并成一行
+    rows = []
+    for i, e in enumerate(entries):
+        dense = e.get("tag") in ("round", "observe")
+        same_as_prev = i > 0 and entries[i - 1]["summary"] == e["summary"]
+        if dense and same_as_prev and i != len(entries) - 1:
+            continue
+        rows.append(e)
+    lines += ["", "| 服务器时间 | 距放场 | " + " | ".join(f"{h} 点段" for h in hs) + " |",
+              "|---|---|" + "---|" * len(hs)]
+    for e in rows:
+        row = ["、".join(f"{name} {e['summary'].get(h, {}).get(k, 0)}" for k, name in BUCKET_NAMES)
+               for h in hs]
+        lines.append(f"| {e['time'][11:23]} | {fmt_elapsed(e.get('el'))} | " + " | ".join(row) + " |")
+    first, last = entries[0], entries[-1]
+    lines += ["", "## 结论(只由上表推出)", ""]
+    for h in hs:
+        c0 = first["summary"].get(h, {})
+        total = sum(c0.values())
+        if not total:
+            continue
+        c1 = last["summary"].get(h, {})
+        free0 = c0["free_locked"] + c0["free_open"]
+        if free0 == total:
+            lines.append(
+                f"- {h} 点段共 {total} 格:首帧全部是 0 元(已锁 {c0['free_locked']}、未锁 {c0['free_open']});"
+                f"到 {last['time'][11:19]}(放场后 {fmt_elapsed(last.get('el'))})仍有 "
+                f"{c1['free_locked'] + c1['free_open']} 格是 0 元,有价可订 {c1['paid_open']} 格。")
+        elif c0["paid_open"]:
+            gone = next((e for e in entries[1:] if not e["summary"].get(h, {}).get("paid_open")), None)
+            if gone:
+                lines.append(f"- {h} 点段:首帧有价可订 {c0['paid_open']} 格,"
+                             f"到 {gone['time'][11:19]}(放场后 {fmt_elapsed(gone.get('el'))})全部被订走。")
+            else:
+                lines.append(f"- {h} 点段:首帧有价可订 {c0['paid_open']} 格,"
+                             f"到 {last['time'][11:19]} 仍有 {c1['paid_open']} 格可订。")
+    lines += [
+        "",
+        f"原始数据:同目录 {date}-first-matrix.json(首帧全部格子)、{date}-timeline.jsonl(逐次快照)。",
+        "本工具不对 0 元格下单。0 元格能否下单:2026-11-02 实测同一请求对有价格格下单成功、"
+        "对 0 元格连续被拒,见当天 logs/snipe-20261102.log。",
+    ]
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 # ---------------------------------------------------------------- 盲抢(周末场)
 
 WEEKS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -373,6 +546,7 @@ def cmd_snipe(cfg):
     print(f"[1/3] 验 token...", end=" ")
     with_retry(wx.date_list, what="验token")
     print("OK")
+    offset = 0.0  # 服务器时间偏差(走到下面的等待分支会被重新对表)
 
     if date in wx.date_list():
         print(f"[!] {date} 已在放场列表里(可能已放场),直接进入匹配")
@@ -420,6 +594,8 @@ def cmd_snipe(cfg):
     print("[3/3] 拉取场地矩阵滑窗下单...", flush=True)
     t0 = time.time()
     tried = set()
+    paths = evidence_paths(TOOL_DIR / "evidence", date)
+    last_summ, first_frame = None, False
     while time.time() - t0 < 120:
         try:
             m = wx.matrix(date)
@@ -427,6 +603,20 @@ def cmd_snipe(cfg):
             print(f"  矩阵未就绪({ex}),1s后重试")
             time.sleep(1)
             continue
+        # 顺手留证(不多发请求):首帧落盘,之后四桶计数每变一次追加时间线,报告重写
+        cells = matrix_cells(m)
+        summ = summarize(cells, hours)
+        tag = "first" if not first_frame else ("round" if summ != last_summ else None)
+        if tag:
+            now_s = time.time() + offset
+            if tag == "first":
+                first_frame = True
+                write_first_frame(paths["first"], date, hours, cfg.get("venue"), cells, now_s)
+                print(f"  [取证] 首帧已存 {paths['first']}")
+            append_jsonl(paths["timeline"], timeline_entry(cells, hours, now_s, None, tag))
+            write_report(paths["report"], date, hours, cfg.get("venue"),
+                         read_jsonl(paths["timeline"]))
+            last_summ = summ
         for field, slots, hs in windows(hours, m, fields=fields):
             skus = tuple(s["sku"] for s in slots)
             if skus in tried:
@@ -481,21 +671,24 @@ def cmd_test_order(cfg, date, start_hour, n_hours, fields="any"):
 
 # ---------------------------------------------------------------- 取证观察
 
-def observe(cfg, date=None, out_dir=None, after_seconds=120, log=print):
-    """放场取证(只探测不下单):等到 9 点放场,之后密集快照矩阵,diff 落盘
-    evidence/<日期>-observe.jsonl。回答核心问题:
-      9-11 的 0 元格是"放场即锁"(内部圈场,证据可交有关部门)
+def observe(cfg, date=None, out_dir=None, after_seconds=120, log=print, hours="09:00-12:00",
+            clock=None, sleep=None):
+    """放场取证(只探测不下单):等到 9 点放场,之后密集快照矩阵,落盘
+    evidence/<日期>-observe.jsonl,并生成 <日期>-report.md。回答核心问题:
+      9-11 的 0 元格是"放场即锁"(从未可订 → 疑似内部圈场,证据可交有关部门)
                   还是"有过可订窗口"(拼手速,盲抢应纳入 0 元格)。
-    返回结论 dict。"""
+    clock() / sleep() 可注入(测试用);默认服务器校准时钟 + time.sleep。返回结论 dict。"""
     wx = Wesais(cfg)
     if not date:
         date = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
     out = Path(out_dir) if out_dir else TOOL_DIR / "evidence"
-    out.mkdir(exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     fp = out / f"{date}-observe.jsonl"
+    paths = evidence_paths(out, date)
     sc = cfg.get("snipe", {})
     publish_h = sc.get("publish_hour", 9)
     max_min = sc.get("max_minutes", 5)
+    sleep = sleep or time.sleep
 
     def emit(obj):
         with fp.open("a", encoding="utf-8") as f:
@@ -504,7 +697,9 @@ def observe(cfg, date=None, out_dir=None, after_seconds=120, log=print):
     log(f"[取证] 目标 {date},观察放场瞬间矩阵,evidence 落盘 {fp.name}")
     server = with_retry(wx.server_time, what="对时")
     offset = server - time.time()
-    now = datetime.fromtimestamp(server)
+    clock = clock or (lambda: time.time() + offset)
+    now = datetime.fromtimestamp(clock())
+    probe = None
     if date in with_retry(wx.date_list, what="验token"):
         log(f"[取证] {date} 已放场,直接快照现有状态(非放场瞬间)")
     else:
@@ -513,86 +708,91 @@ def observe(cfg, date=None, out_dir=None, after_seconds=120, log=print):
         if now >= trig:
             fail(f"{date} 未放场且放场时刻({pub_day:%m-%d} {publish_h}:00)已过,"
                  f"取证要在放场前启动")
-        target_epoch = server + (trig - now).total_seconds() - 10  # 提前10s到位
+        target_epoch = clock() + (trig - now).total_seconds() - 10  # 提前10s到位
         log(f"[取证] 服务器时间 {now:%m-%d %H:%M:%S},等到 {pub_day:%m-%d}"
             f" {publish_h - 1}:59:50 就位")
         while True:
-            remain = target_epoch - (time.time() + offset)
+            remain = target_epoch - clock()
             if remain <= 0:
                 break
-            time.sleep(min(remain, 30))
-        t0 = time.time() + offset
+            sleep(min(remain, 30))
+        t0 = clock()
         n = 0
         while True:
             n += 1
             try:
                 if date in wx.date_list():
-                    log(f"[取证] {date} 放场!第{n}次探测,耗时{time.time()+offset-t0:.1f}s")
+                    probe = {"probe": n, "seconds": round(clock() - t0, 1)}
+                    log(f"[取证] {date} 放场!第{n}次探测,耗时{clock() - t0:.1f}s")
                     break
             except Exception as ex:
                 log(f"[取证] 探测异常({ex}),继续")
-            if time.time() + offset - t0 > max_min * 60:
+            if clock() - t0 > max_min * 60:
                 fail(f"{max_min}分钟内未见放场,取证中止(放场时间可能变了)")
-            time.sleep(0.35)
+            sleep(0.35)
 
-    # 放场后密集快照:前 30s 每 0.5s,之后每 2s,diff 落盘
-    prev, t0 = None, time.time() + offset
-    bookable_since = {}   # (f,t) -> 首次可订时刻(0元格取证关键数据)
-    locked_at = {}        # (f,t) -> 从可订变锁的时刻(被抢时刻)
-    emit({"ts": t0, "kind": "start", "date": date})
+    # 放场后密集快照:前 30s 每 0.5s,之后每 2s。首帧存全部格子,之后只存变化;每条都带四桶小计
+    t0 = clock()
+    prev, records, cells = None, [], {}
+    bookable_since = {}   # "场|时段" -> 首次可订的时刻(秒,自发现放场起)
+    locked_at = {}        # "场|时段" -> 从可订变锁的时刻(被抢时刻)
+    emit({"ts": round(t0, 3), "time": fmt_server_time(t0), "kind": "start", "date": date})
     while True:
-        el = time.time() + offset - t0
+        el = clock() - t0
         if el > after_seconds:
             break
         try:
             m = wx.matrix(date)
         except Exception as ex:
             log(f"[取证] 矩阵未就绪({ex})")
-            time.sleep(0.3)
+            sleep(0.3)
             continue
-        cur = {}
-        for (f, t), s in m["slots"].items():
-            ok = Wesais.bookable(s)
-            cur[(f, t)] = {"ok": ok, "lock": s["is_lock"],
-                           "st": s["lock_status"], "p": s["price"]}
-            if ok:
-                bookable_since.setdefault((f, t), el)
-            elif (f, t) in bookable_since and (f, t) not in locked_at:
-                locked_at[(f, t)] = el
-        now_ts = time.time() + offset
+        cells = matrix_cells(m)
+        for key, v in cells.items():
+            if v["ok"]:
+                bookable_since.setdefault(key, el)
+            elif key in bookable_since and key not in locked_at:
+                locked_at[key] = el
+        entry = timeline_entry(cells, hours, clock(), el, "observe")
+        records.append({k: v for k, v in entry.items() if k != "cells"})
         if prev is None:
-            emit({"ts": now_ts, "el": round(el, 2), "kind": "full",
-                  "slots": {f"{f}|{t}": v for (f, t), v in cur.items()}})
+            emit(dict(entry, kind="full"))
         else:
-            diff = {f"{f}|{t}": v for (f, t), v in cur.items() if prev.get((f, t)) != v}
+            diff = {k: v for k, v in cells.items() if prev.get(k) != v}
             if diff:
-                emit({"ts": now_ts, "el": round(el, 2), "kind": "diff",
-                      "changes": diff})
-        prev = cur
-        time.sleep(0.5 if el < 30 else 2.0)
+                emit({"ts": entry["ts"], "time": entry["time"], "el": entry["el"],
+                      "kind": "diff", "summary": entry["summary"], "changes": diff})
+        prev = cells
+        sleep(0.5 if el < 30 else 2.0)
 
     # 分析:9-11(0元格)是否曾可订;11-12 秒杀进度
-    morning = [k for k in (prev or {}) if k[1].startswith(("09:00", "10:00"))]
+    def hour_of(key):
+        return key.split("|", 1)[1]
+
+    morning = [k for k in cells if hour_of(k).startswith(("09:00", "10:00"))]
     opened = [k for k in morning if k in bookable_since]
-    eleven = [k for k in (prev or {}) if k[1].startswith("11:00")]
-    eleven_left = sum(1 for k in eleven if (prev or {}).get(k, {}).get("ok"))
+    eleven = [k for k in cells if hour_of(k).startswith("11:00")]
+    eleven_left = sum(1 for k in eleven if cells[k]["ok"])
     conclusion = {
-        "date": date, "kind": "summary",
+        "date": date, "kind": "summary", "probe": probe,
         "morning_slots": len(morning), "morning_ever_bookable": len(opened),
         "verdict": "放场即锁(从未可订)→ 疑似内部圈场,证据在此"
         if morning and not opened else
-        (f"曾有{len(opened)}个0元格可订,窗口见 locked_at"
+        (f"曾有{len(opened)}个0元格可订,窗口见 windows"
          if opened else "无9-11槽数据"),
         "eleven_left_after": eleven_left,
     }
     if opened:
         conclusion["windows"] = [
-            {"slot": f"{f}|{t}", "opened_at": round(bookable_since[(f, t)], 1),
-             "locked_at": round(locked_at[(f, t)], 1) if (f, t) in locked_at else None}
-            for f, t in sorted(opened)]
-    emit(dict(ts=time.time() + offset, **conclusion))
+            {"slot": k, "opened_at": round(bookable_since[k], 1),
+             "locked_at": round(locked_at[k], 1) if k in locked_at else None}
+            for k in sorted(opened)]
+    emit(dict(ts=round(clock(), 3), time=fmt_server_time(clock()), **conclusion))
+    report = write_report(paths["report"], date, hours, cfg.get("venue"), records, probe)
     log(f"[取证] 结论: {conclusion['verdict']};11-12格剩余可订 {eleven_left}/{len(eleven)}")
     log(f"[取证] 证据文件: {fp}")
+    if report:
+        log(f"[取证] 人读报告: {report}")
     return conclusion
 
 

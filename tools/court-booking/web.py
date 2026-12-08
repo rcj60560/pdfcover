@@ -287,22 +287,68 @@ def publish(done, unknowns):
     STATE["result"] = {"orders": list(done.values()), "unknown": list(unknowns)}
 
 
-def dump_first_matrix(m, date):
-    """放场后第一份矩阵快照落盘(每战必留证,顺带回答9-11有无窗口)。
-    m = 抢场循环刚拉到的那份矩阵——不再自己多查一轮,首单前不多花一次往返(评审 P2)。"""
+POST_SNAPSHOT_S = (60, 180, 300, 600, 900, 1200, 1800)  # 放场后定点快照(秒):过半小时还锁着就是证据
+
+
+def take_evidence(m, date, hours, cfg, release_epoch, release, tag):
+    """抢场过程顺手留证(用的就是循环刚拉的矩阵,不多发请求)。
+    首帧 → evidence/<日期>-first-matrix.json(接口原始字段 + 服务器时间);
+    每次四桶计数变化 → 追加 <日期>-timeline.jsonl;<日期>-report.md 每次重写。"""
+    paths = snipe.evidence_paths(EVID_DIR, date)
+    now_s = server_now()
+    el = None if release_epoch is None else now_s - release_epoch
     try:
-        snap = {f"{f}|{t}": {"ok": snipe.Wesais.bookable(s), "p": s["price"]}
-                for (f, t), s in m["slots"].items()}
-        fp = EVID_DIR / f"{date}-first-matrix.json"
-        fp.write_text(json.dumps({"date": date, "ts": time.time(),
-                                  "slots": snap}, ensure_ascii=False),
-                      encoding="utf-8")
-        morning = [k for k in snap if k.split("|")[1].startswith(("09:00", "10:00"))]
-        opened = [k for k in morning if snap[k]["ok"]]
-        log(f"[取证] 放场首帧矩阵已存 {fp.name};9-11格曾可订 {len(opened)}/{len(morning)}"
-            f"{'(有窗口!)' if opened else '(放场即锁)'}")
+        cells = snipe.matrix_cells(m)
+        if tag == "first":
+            snipe.write_first_frame(paths["first"], date, hours, cfg.get("venue"), cells,
+                                    now_s, el, release, STATE.get("offset", 0.0))
+            morning = [k for k in cells if k.split("|", 1)[1][:2] in ("09", "10")]
+            locked = [k for k in morning
+                      if cells[k]["p"] == "0.00" and (cells[k]["lock"] or cells[k]["st"])]
+            opened = [k for k in morning
+                      if cells[k]["p"] == "0.00" and not (cells[k]["lock"] or cells[k]["st"])]
+            log(f"[取证] 首帧已存 {paths['first'].name}(服务器时间 {snipe.fmt_server_time(now_s)}):"
+                f"9-11 点共 {len(morning)} 格 = 0元已锁 {len(locked)} + 0元未锁 {len(opened)}"
+                f" + 有价 {len(morning) - len(locked) - len(opened)}")
+        snipe.append_jsonl(paths["timeline"],
+                           snipe.timeline_entry(cells, hours, now_s, el, tag))
+        snipe.write_report(paths["report"], date, hours, cfg.get("venue"),
+                           snipe.read_jsonl(paths["timeline"]), release)
+        if tag == "first":
+            log(f"[取证] 报告 {paths['report'].name}:态势每变一次自动更新,抢完后台再定点续拍")
     except Exception as ex:
-        log(f"[取证] 首帧矩阵落盘失败({ex})——不影响抢场")
+        log(f"[取证] 留证失败({ex})——不影响抢场")
+
+
+def post_monitor(date, hours, cfg, release_epoch, release, make_client):
+    """抢场结束后的定点取证:放场后 1/3/5/10/15/20/30 分钟各拍一次矩阵
+    (共 7 个请求),续写时间线和报告——证明那批格子过了半小时还是锁的。"""
+    paths = snipe.evidence_paths(EVID_DIR, date)
+    for off in POST_SNAPSHOT_S:
+        try:
+            remain = release_epoch + off - server_now()
+            while remain > 0:
+                time.sleep(min(remain, 30))
+                remain = release_epoch + off - server_now()
+            m = make_client().matrix(date)
+            now_s = server_now()
+            snipe.append_jsonl(paths["timeline"], snipe.timeline_entry(
+                snipe.matrix_cells(m), hours, now_s, now_s - release_epoch, "post"))
+            snipe.write_report(paths["report"], date, hours, cfg.get("venue"),
+                               snipe.read_jsonl(paths["timeline"]), release)
+            log(f"[取证] 放场后 {snipe.fmt_elapsed(off)}快照:目标区[{hours}] {snipe.zone_summary(hours, m)}")
+        except Exception as ex:
+            log(f"[取证] 放场后 {snipe.fmt_elapsed(off)}快照失败({str(ex)[:80]})")
+
+
+def start_post_monitor(date, hours, cfg, release_epoch, release, make_client):
+    if not POST_SNAPSHOT_S or release_epoch is None:
+        return
+    log("[取证] 后台定点快照:放场后 "
+        + "/".join(str(s // 60) for s in POST_SNAPSHOT_S) + " 分钟各一次,报告自动更新")
+    threading.Thread(target=post_monitor,
+                     args=(date, hours, cfg, release_epoch, release, make_client),
+                     daemon=True).start()
 
 
 def worker(cfg, date, accs, hours):
@@ -330,6 +376,7 @@ def worker(cfg, date, accs, hours):
         server = snipe.with_retry(wx_main().server_time, what="对时")
         STATE["offset"] = server - time.time()
 
+        release_epoch, release = None, None  # 放场时刻(服务器时间)/ 发现放场的探测序号
         if date in wx_main().date_list():
             log(f"{date} 已在放场列表,直接进入匹配")
             STATE["phase"] = "matching"
@@ -347,6 +394,7 @@ def worker(cfg, date, accs, hours):
                             f"超过 {grace / 60:.0f} 分钟——放场时间可能变了,停止")
                 log(f"[FAIL] {fail_msg}")
                 return finish("failed")
+            release_epoch = trig.timestamp()
             STATE["trigger_at"] = server + (trig - now).total_seconds() - 5
             if STATE["trigger_at"] > server:
                 log(f"等到 {trig:%m-%d %H:%M:%S}(服务器时间)开抢,"
@@ -392,6 +440,7 @@ def worker(cfg, date, accs, hours):
                 n += 1
                 try:
                     if date in wx_main().date_list():
+                        release = {"probe": n, "seconds": round(server_now() - t0, 1)}
                         log(f"[!!] {date} 放场!第{n}次探测,"
                             f"耗时{server_now() - t0:.1f}s")
                         break
@@ -414,7 +463,7 @@ def worker(cfg, date, accs, hours):
         unknowns = []  # 下单超时、状态待核对的号(可能已锁场,不再对它下单)
         pending = [a for a in accs if a["name"] in clients]
         last_zone = None  # 目标区态势时间线(抢场即取证):变化才打一行
-        first = True
+        last_summ, first = None, True
         while time.time() - t0 < 120 and pending and not STOP.is_set():
             try:
                 m = wx_main().matrix(date)
@@ -422,9 +471,14 @@ def worker(cfg, date, accs, hours):
                 log(f"矩阵未就绪({ex}),1s后重试")
                 STOP.wait(1)
                 continue
+            summ = snipe.summarize(snipe.matrix_cells(m), hours)
             if first:
                 first = False
-                dump_first_matrix(m, date)  # 首帧就是这份矩阵,不再多查一轮
+                take_evidence(m, date, hours, cfg, release_epoch, release, "first")
+                last_summ = summ
+            elif summ != last_summ:  # 四桶计数变了才记:时间线 = 态势变化史
+                take_evidence(m, date, hours, cfg, release_epoch, release, "round")
+                last_summ = summ
             zone = snipe.zone_summary(hours, m)
             if zone != last_zone:
                 log(f"目标区[{hours}]: {zone}")
@@ -482,6 +536,7 @@ def worker(cfg, date, accs, hours):
                 log("本轮未全成,0.8s后重拉矩阵")
                 STOP.wait(0.8)
         publish(done, unknowns)
+        start_post_monitor(date, hours, cfg, release_epoch, release, wx_main)
         if unknowns:
             note = "、".join(unknowns) + " 下单超时,状态待核对——去小程序「待支付」看一眼"
             STATE["alarm"] = f"{STATE['alarm']};{note}" if STATE["alarm"] else note
