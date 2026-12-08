@@ -5,6 +5,7 @@
   windows         滑窗匹配:最早开始优先、场地按序、同起点长段优先、尾段可延1小时
   expand_hours    整点区间解析(原有)
 """
+import copy
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -262,33 +263,50 @@ def test_create_order_request_id():
 class FakeWx(snipe.Wesais):
     """命令行/网页共用的假客户端(不打网络;test_web.py 也用)。
     状态按 token 存在 FakeWx.state[token](每次 client_of 都会新建实例,状态跟 token 走):
-      orders    [(skus, request_id)]
-      script    每次下单的剧本:异常或响应;空=成功
-      released  目标日是否已在放场列表(False=还没放)
-      alive     False=date_list 报 40101(token 失效)
-      on_order  下单前的钩子(模拟"下单途中点了停止"等)
+      orders        [(skus, request_id)]
+      script        每次下单的剧本:异常或响应;空=成功
+      released      目标日是否已在放场列表(False=还没放)
+      release_after date_list 被调到第几次起算放场(模拟"轮询几轮后放场")
+      alive         False=date_list 报 40101(token 失效)
+      on_order      下单前的钩子(模拟"下单途中点了停止"等),参数是假客户端
+      on_date       date_list 取到结果后的钩子(模拟"探测途中换了 token"),参数是假客户端
+    类属性 FakeWx.now:server_time() 的返回值(None=真实时间),用来摆"服务器时间"。
     目标日已在放场列表 → 跳过等待直接匹配;9-11 锁死、11-13 可订 → 首选 1# 11:00-13:00。"""
     date = "2099-01-03"
     state = {}
+    now = None
+    DEFAULT = {"orders": [], "script": [], "n_matrix": 0, "n_date": 0, "alive": True,
+               "released": True, "release_after": None, "on_order": None, "on_date": None}
 
     def __init__(self, cfg=None, token=""):
         self.token = (cfg or {}).get("token") or token
-        self.st = self.state.setdefault(self.token, {
-            "orders": [], "script": [], "n_matrix": 0, "n_date": 0,
-            "alive": True, "released": True, "on_order": None})
+        self.st = self.state.setdefault(self.token, copy.deepcopy(self.DEFAULT))
 
     @classmethod
     def reset(cls):
         cls.state.clear()
+        cls.now = None
+
+    @classmethod
+    def prep(cls, token, **kw):
+        """开抢前预置某 token 的状态(剧本/钩子)"""
+        st = cls.state.setdefault(token, copy.deepcopy(cls.DEFAULT))
+        st.update(kw)
+        return st
 
     def server_time(self):
-        return time.time()
+        return FakeWx.now if FakeWx.now is not None else time.time()
 
     def date_list(self):
         self.st["n_date"] += 1
         if not self.st["alive"]:
             raise RuntimeError("getDateList 失败: 请重新登陆 (code=40101)")
-        return [self.date] if self.st["released"] else []
+        n = self.st["n_date"]
+        released = self.st["released"] or (
+            self.st["release_after"] is not None and n >= self.st["release_after"])
+        if self.st["on_date"]:
+            self.st["on_date"](self)
+        return [self.date] if released else []
 
     def matrix(self, date):
         self.st["n_matrix"] += 1
@@ -362,9 +380,7 @@ def test_cmd_snipe_ignores_stale_mission_date():
 def test_cmd_snipe_timeout_stops():
     """命令行下单读超时:不再换候选硬试,直接停下提示去小程序核对"""
     def run():
-        FakeWx.state.setdefault("t", {"orders": [], "script": [], "n_matrix": 0, "n_date": 0,
-                                      "alive": True, "released": True, "on_order": None})
-        FakeWx.state["t"]["script"] = [requests.exceptions.ReadTimeout("rt"), {"code": 200}]
+        FakeWx.prep("t", script=[requests.exceptions.ReadTimeout("rt"), {"code": 200}])
         try:
             snipe.cmd_snipe(dict(CLI_CFG, mission=dict(CLI_CFG["mission"])))
             raise AssertionError("读超时应当 sys.exit")

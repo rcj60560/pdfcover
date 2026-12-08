@@ -161,11 +161,16 @@ def order_api():
         if bad:
             return jsonify(error=f"{field} 以下时段已不可订: "
                                  f"{','.join(t[:5] for t in bad)}"), 200
-        resp = snipe.with_retry(lambda: wx.create_order(
-            [s["sku"] for s in slots]), tries=2, what="下单")
+        status, resp = snipe.place_order(wx, [s["sku"] for s in slots])
     except Exception as ex:
         return jsonify(error=f"请求异常: {str(ex)[:150]}"), 200
-    if resp.get("code") == 200:
+    if status == "unknown":  # 请求已发出没等到响应:可能已锁场,提示核对而不是让他重下
+        log(f"[待核对] 手动下单 {date} {field} {start}-{end} 请求超时——订单可能已建成")
+        return jsonify(error="下单请求超时:订单可能已经建成。先去小程序「待支付」看一眼,"
+                             "有就付款或取消,别立刻重下"), 200
+    if status == "error":
+        return jsonify(error=f"下单请求失败(没发出去/无有效响应): {str(resp)[:150]}"), 200
+    if status == "ok":
         try:
             lst = resp["data"]["list"]
             order = {"account": accs[idx]["name"],
@@ -176,7 +181,10 @@ def order_api():
                 f"订单{order['order_no']} ¥{order['pay']}")
             return jsonify(ok=True, result={"orders": [order]})
         except (KeyError, TypeError):
-            return jsonify(error=f"响应结构异常: {str(resp)[:200]}"), 200
+            log(f"[待核对] 手动下单 {date} {field} {start}-{end} code=200 但响应结构异常: "
+                f"{str(resp)[:200]}")
+            return jsonify(error="响应结构异常:订单可能已经建成,去小程序「待支付」核对("
+                                 f"{str(resp)[:120]})"), 200
     return jsonify(error=f"下单失败: {resp.get('message')} (code={resp.get('code')})"), 200
 
 
@@ -272,11 +280,17 @@ def state_api():
 
 # ---------------------------------------------------------------- 抢场线程
 
-def dump_first_matrix(cfg, date):
-    """放场后第一份矩阵快照落盘(每战必留证,顺带回答9-11有无窗口)。"""
+def publish(done, unknowns):
+    """订单结果即时落进 STATE(页面轮询到就弹付款提醒)。每成一单发布一次;
+    且先发布再判停止——旧实现停止时先 return finish("success") 再写 result,
+    出现"成功却没有订单结果"(2026-12-04 评审 P1)。"""
+    STATE["result"] = {"orders": list(done.values()), "unknown": list(unknowns)}
+
+
+def dump_first_matrix(m, date):
+    """放场后第一份矩阵快照落盘(每战必留证,顺带回答9-11有无窗口)。
+    m = 抢场循环刚拉到的那份矩阵——不再自己多查一轮,首单前不多花一次往返(评审 P2)。"""
     try:
-        wx = client_of(cfg, next(a for a in accounts_of(cfg) if a.get("token")))
-        m = wx.matrix(date)
         snap = {f"{f}|{t}": {"ok": snipe.Wesais.bookable(s), "p": s["price"]}
                 for (f, t), s in m["slots"].items()}
         fp = EVID_DIR / f"{date}-first-matrix.json"
@@ -305,12 +319,18 @@ def worker(cfg, date, accs, hours):
             STATE["alarm"] = "所有 token 失效,换 token 后重新开抢"
             log(f"[FAIL] {STATE['alarm']}")
             return finish("failed")
-        wx0 = next(iter(clients.values()))
+        main = next(iter(clients))  # 主号:探测放场/拉矩阵都用它
+
+        def wx_main():
+            """主号当前的客户端。等待期换过 token 的话 clients[main] 已是新实例。
+            旧实现把启动时的实例存成 wx0 一直用——换了 token 探测照样 401(评审 P1)。"""
+            return clients.get(main) or next(iter(clients.values()))
+
         sc = cfg.get("snipe", {})
-        server = snipe.with_retry(wx0.server_time, what="对时")
+        server = snipe.with_retry(wx_main().server_time, what="对时")
         STATE["offset"] = server - time.time()
 
-        if date in wx0.date_list():
+        if date in wx_main().date_list():
             log(f"{date} 已在放场列表,直接进入匹配")
             STATE["phase"] = "matching"
         else:
@@ -320,13 +340,19 @@ def worker(cfg, date, accs, hours):
             # 放场日 = 目标日期 - 2 天(目标可能是未来的周四放的,不能默认今天)
             pub_day = datetime.strptime(date, "%Y-%m-%d") - timedelta(days=2)
             trig = pub_day.replace(hour=pub_h, minute=0, second=0, microsecond=0)
-            if now >= trig:
-                fail_msg = f"目标 {date} 未放场且今天 {pub_h}:00 已过——目标推导异常,停止"
+            # 放场点刚过(点晚了/放场晚了)不立刻判死:给满一个轮询窗口(max_minutes)直接轮询
+            grace = sc.get("max_minutes", 5) * 60
+            if (now - trig).total_seconds() >= grace:
+                fail_msg = (f"目标 {date} 未放场,且放场时刻 {pub_day:%m-%d} {pub_h} 点已过"
+                            f"超过 {grace / 60:.0f} 分钟——放场时间可能变了,停止")
                 log(f"[FAIL] {fail_msg}")
                 return finish("failed")
             STATE["trigger_at"] = server + (trig - now).total_seconds() - 5
-            log(f"等到 {trig:%m-%d %H:%M:%S}(服务器时间)开抢,"
-                f"约{(STATE['trigger_at'] - server) / 60:.0f}分钟,期间别关页面")
+            if STATE["trigger_at"] > server:
+                log(f"等到 {trig:%m-%d %H:%M:%S}(服务器时间)开抢,"
+                    f"约{(STATE['trigger_at'] - server) / 60:.0f}分钟,期间别关页面")
+            else:
+                log(f"放场时刻 {trig:%m-%d} {pub_h} 点刚过不到 {grace / 60:.0f} 分钟,直接轮询")
             last_check = time.time()
             while True:  # 到点必退(不用 STOP.wait(0) 当出口,防死循环——今天的教训)
                 remain = STATE["trigger_at"] - server_now()
@@ -346,7 +372,7 @@ def worker(cfg, date, accs, hours):
                         try:
                             c = client_of({"venue": cfg["venue"]}, fa)
                             c.date_list()
-                            clients[name] = c  # 采纳(可能是刚换的新token)
+                            clients[name] = c  # 采纳(可能是刚换的新token);wx_main() 随之取到
                         except Exception as ex:
                             fails.append(f"{name}({str(ex)[:50]})")
                     if fails:
@@ -365,7 +391,7 @@ def worker(cfg, date, accs, hours):
             while not STOP.is_set():
                 n += 1
                 try:
-                    if date in wx0.date_list():
+                    if date in wx_main().date_list():
                         log(f"[!!] {date} 放场!第{n}次探测,"
                             f"耗时{server_now() - t0:.1f}s")
                         break
@@ -382,64 +408,86 @@ def worker(cfg, date, accs, hours):
             if STOP.is_set():
                 return finish("stopped")
             STATE["phase"] = "matching"
-            dump_first_matrix(cfg, date)
 
         # 滑窗盲抢:每号独立取最早连续可订段;被拒/被秒换下一个,120s 上限
         t0, done, tried = time.time(), {}, set()
+        unknowns = []  # 下单超时、状态待核对的号(可能已锁场,不再对它下单)
         pending = [a for a in accs if a["name"] in clients]
         last_zone = None  # 目标区态势时间线(抢场即取证):变化才打一行
+        first = True
         while time.time() - t0 < 120 and pending and not STOP.is_set():
             try:
-                m = wx0.matrix(date)
+                m = wx_main().matrix(date)
             except Exception as ex:
                 log(f"矩阵未就绪({ex}),1s后重试")
                 STOP.wait(1)
                 continue
+            if first:
+                first = False
+                dump_first_matrix(m, date)  # 首帧就是这份矩阵,不再多查一轮
             zone = snipe.zone_summary(hours, m)
             if zone != last_zone:
                 log(f"目标区[{hours}]: {zone}")
                 last_zone = zone
             for acc in list(pending):
+                if STOP.is_set():  # 点了停止:剩下的号这一轮不再发单
+                    break
+                name = acc["name"]
                 # 一号一场地:绑定场地只扫该场,"any"=全场地扫最早可订
                 pool = [acc["field"]] if acc.get("field", "any") != "any" else None
                 for field, slots, hs in snipe.windows(hours, m, fields=pool):
+                    if STOP.is_set():
+                        break
                     skus = tuple(s["sku"] for s in slots)
-                    key = (acc["name"], skus)
+                    key = (name, skus)
                     if key in tried:
                         continue
                     tried.add(key)
-                    try:
-                        resp = snipe.with_retry(
-                            lambda: clients[acc["name"]].create_order(list(skus)),
-                            tries=2, what="下单")
-                    except Exception as ex:
-                        log(f"{acc['name']} 请求异常({hs} {field}): {ex}")
-                        continue
-                    if resp.get("code") == 200:
+                    status, resp = snipe.place_order(clients[name], list(skus))
+                    if status == "ok":
                         try:
                             lst = resp["data"]["list"]
-                            done[acc["name"]] = {
-                                "account": acc["name"],
+                            done[name] = {
+                                "account": name,
                                 "order_no": lst["order"]["order_no"],
                                 "pay": lst["order"]["pay_price"],
                                 "items": [i["sku_info"] for i in lst["item"]]}
-                            log(f"[OK] {acc['name']}: {field} {hs} "
-                                f"订单{done[acc['name']]['order_no']} "
-                                f"应付¥{done[acc['name']]['pay']}")
-                            pending.remove(acc)
-                            break
                         except (KeyError, TypeError):
-                            log(f"{acc['name']} code=200但结构异常: {str(resp)[:120]}")
-                    else:
-                        log(f"{acc['name']} 下单失败({hs} {field}): code={resp.get('code')} "
+                            log(f"[待核对] {name} code=200 但响应结构异常: {str(resp)[:120]}"
+                                f"——订单可能已成,去小程序「待支付」核对")
+                            unknowns.append(name)
+                            pending.remove(acc)
+                            publish(done, unknowns)
+                            break
+                        log(f"[OK] {name}: {field} {hs} "
+                            f"订单{done[name]['order_no']} "
+                            f"应付¥{done[name]['pay']}")
+                        pending.remove(acc)
+                        publish(done, unknowns)  # 每成一单立刻发布:页面马上弹付款提醒,
+                        break                    # 不等另一个号抢完(付款只有 6 分钟)
+                    if status == "reject":
+                        log(f"{name} 下单失败({hs} {field}): code={resp.get('code')} "
                             f"msg={resp.get('message') or '(空)'} "
                             f"resp={str(resp)[:120]},换下一个")
+                    elif status == "unknown":
+                        log(f"[待核对] {name} 下单请求超时({hs} {field}):订单可能已经建成,"
+                            f"不再对它下单——立刻去小程序「待支付」看,有就付款")
+                        unknowns.append(name)
+                        pending.remove(acc)
+                        publish(done, unknowns)
+                        break
+                    else:
+                        log(f"{name} 请求异常({hs} {field}): {resp},换下一个")
             if pending:
                 log("本轮未全成,0.8s后重拉矩阵")
                 STOP.wait(0.8)
+        publish(done, unknowns)
+        if unknowns:
+            note = "⚠ " + "、".join(unknowns) + " 下单超时,状态待核对——去小程序「待支付」看一眼"
+            STATE["alarm"] = f"{STATE['alarm']};{note}" if STATE["alarm"] else note
+            log(f"[ALARM] {note}")
         if STOP.is_set():
-            return finish("stopped" if not done else "success")
-        STATE["result"] = {"orders": list(done.values())}
+            return finish("success" if done else "stopped")
         if done:
             log(f"[OK] 完成:{len(done)}/{len(accs)} 个号抢到,"
                 f"{'另一个号没抢到' if pending else '全部得手'}")
