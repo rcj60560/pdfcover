@@ -51,10 +51,10 @@ class Wesais:
             "Referer": "https://xcx.wesais.com/",
         })
 
-    def post(self, path, timeout=10, **params):
+    def post(self, path, timeout=10, request_id=None, **params):
         params.setdefault("business_id", self.business_id)
         params.setdefault("stadium_id", self.stadium_id)
-        params["request_id"] = uuid.uuid4().hex
+        params["request_id"] = request_id or uuid.uuid4().hex  # 下单重试复用同一个(见 place_order)
         r = self.s.post(API + path, data={k: str(v) for k, v in params.items()},
                         timeout=timeout)
         r.raise_for_status()
@@ -93,9 +93,10 @@ class Wesais:
                     slots[(name, slot["time_str"])] = slot
         return {"fields": fields, "slots": slots}
 
-    def create_order(self, skus):
-        """下单。skus: sku字符串列表(连续多时段同场)。成功返回订单dict。"""
-        d = self.post("/shop/order/create", timeout=6,
+    def create_order(self, skus, request_id=None):
+        """下单。skus: sku字符串列表(连续多时段同场)。成功返回订单dict。
+        request_id 由 place_order 传入:重试沿用同一个,防重复下单。"""
+        d = self.post("/shop/order/create", timeout=6, request_id=request_id,
                       sys_id=13,
                       sku_slice=",".join(f"{sku}:1" for sku in skus),
                       business_type=1301,
@@ -124,6 +125,13 @@ def expand_hours(hours):
     if ma != "00" or mb != "00" or not (0 <= int(ha) < int(hb) <= 24):
         raise ValueError(f"hours 只支持整点递增区间,如 19:00-21:00 : {hours}")
     return [f"{h:02d}:00--{h + 1:02d}:00" for h in range(int(ha), int(hb))]
+
+
+def want_fields(want):
+    """配置里的场地偏好 → windows(fields=...) 参数:去掉 "any"(=不限定),空则 None。
+    直接把 ["any"] 传给 windows 会被当成字面场号,一个候选都出不来(2026-12-04 评审 P2)。"""
+    fs = [f for f in (want.get("fields") or []) if f and f != "any"]
+    return fs or None
 
 
 def candidates(want, matrix):
@@ -223,6 +231,28 @@ def with_retry(fn, tries=3, delay=0.4, what="请求"):
     raise RuntimeError(f"{what}连续{tries}次失败: {last}")
 
 
+def place_order(client, skus):
+    """下单(防重复下单)。返回 (status, resp):
+      "ok"      下单成功(code=200),resp 为响应
+      "reject"  服务端明确拒绝(code!=200,如格子被占),resp 为响应——可换下一个候选
+      "unknown" 请求已发出但没等到响应(读超时):可能已经锁场,不能再对它下单;
+                resp 为异常,去小程序「待支付」核对
+      "error"   连接层失败(请求没发出去/响应不是JSON),同一 request_id 重试一次仍失败
+    同一次下单的重试复用同一个 request_id(服务端可据此去重),绝不换新单号重发——
+    旧实现超时后 with_retry 换新 request_id 再发,第一单若已成就是两单(2026-12-04 评审 P1)。"""
+    rid = uuid.uuid4().hex
+    for attempt in (1, 2):
+        try:
+            resp = client.create_order(skus, request_id=rid)
+            return ("ok" if resp.get("code") == 200 else "reject"), resp
+        except requests.exceptions.ReadTimeout as ex:  # 已发出,等响应超时
+            return "unknown", ex
+        except (requests.exceptions.RequestException, ValueError) as ex:
+            if attempt == 2:
+                return "error", ex
+            time.sleep(0.3)
+
+
 # ---------------------------------------------------------------- 输出辅助
 
 def print_matrix(matrix, date):
@@ -295,28 +325,34 @@ def cmd_check(cfg):
     offset = server - time.time()
     print(f"[OK] 服务器时间 {datetime.fromtimestamp(server):%H:%M:%S}"
           f" (本机偏差 {offset:+.2f}s)")
-    # 3. 目标日期矩阵
-    date = cfg["mission"]["date"]
-    if date in dates:
+    # 3. 目标日期矩阵(mission.date 可缺省/是旧日期——只在该日期已放场时打印)
+    date = (cfg.get("mission") or {}).get("date")
+    if date and date in dates:
         m = wx.matrix(date)
         print_matrix(m, date)
-        got = list(match_all(cfg["mission"]["wants"], m))
+        got = list(match_all((cfg.get("mission") or {}).get("wants")
+                             or [{"hours": "09:00-12:00"}], m))
         print(f"\n当前偏好下可立即下单的组合: {len(got)} 个")
         for want, field, slots in got[:5]:
             print(f"  · {want['hours']} {field} "
                   f"(¥{'/'.join(s['price'] for s in slots)})")
     else:
-        print(f"[..] 目标日期 {date} 还未放场(放场后重跑可见矩阵)")
+        print(f"[..] 目标日期 {date or '(config.json 未填 mission.date)'} "
+              f"还未放场(放场后重跑可见矩阵)")
 
 
 def cmd_snipe(cfg):
     wx = Wesais(cfg)
     want = (cfg.get("mission") or {}).get("wants", [{}])[0]
     hours = want.get("hours", "09:00-12:00")
-    fields = want.get("fields") or None
-    snipe.expand_hours(hours)  # 区间合法性前置校验
-    # 目标日期:mission.date 指定 > 自动推导下一个周末放场日
+    expand_hours(hours)  # 区间合法性前置校验
+    fields = want_fields(want)
+    # 目标日期:mission.date 指定 > 自动推导下一个周末放场日。
+    # mission.date 是上次网页版开抢留下的,过期就忽略(否则拿着旧日期直接判"放场点已过")
     date = (cfg.get("mission") or {}).get("date")
+    if date and date <= datetime.now().strftime("%Y-%m-%d"):
+        print(f"[目标] config.json 里的 mission.date={date} 已过期,忽略,改自动推导")
+        date = None
     if not date:
         day, date, week = next_snipe_day()
         if not date:
@@ -324,6 +360,9 @@ def cmd_snipe(cfg):
                  "或手动在 config.json 的 mission.date 指定日期")
         print(f"[目标] {week} {date}(今天 {(datetime.now() + timedelta(days=2)).strftime('%m-%d')}"
               f" +2 天规则自动推导)")
+    else:
+        week = WEEKS[datetime.strptime(date, "%Y-%m-%d").weekday()]
+        print(f"[目标] {week} {date}(config.json 的 mission.date 指定)")
     sc = cfg.get("snipe", {})
     publish_h = sc.get("publish_hour", 9)
     fast_ms = sc.get("fast_interval_ms", 350)
@@ -393,23 +432,24 @@ def cmd_snipe(cfg):
             if skus in tried:
                 continue
             tried.add(skus)
-            try:
-                resp = with_retry(lambda: wx.create_order(list(skus)),
-                                  tries=2, what="下单")
-            except Exception as ex:
-                print(f"  下单请求异常({hs} {field}): {ex},换下一个")
-                continue
-            if resp.get("code") == 200:
+            status, resp = place_order(wx, list(skus))
+            if status == "ok":
                 try:
                     lst = resp["data"]["list"]
                     announce_success(lst["order"]["order_no"], lst["item"],
                                      lst["order"]["pay_price"])
                     return
                 except (KeyError, TypeError):
-                    print(f"  code=200但结构异常,按失败处理: {str(resp)[:200]}")
-            else:
+                    fail(f"  code=200 但响应结构异常({str(resp)[:200]})——订单可能已经建成,"
+                         "去小程序「待支付」看一眼,别重跑")
+            elif status == "reject":
                 print(f"  下单失败({hs} {field}): "
                       f"{resp.get('message')} (code={resp.get('code')}),换下一个")
+            elif status == "unknown":
+                fail(f"下单请求超时({hs} {field})——订单可能已经建成,不再重试。"
+                     "立刻去小程序「待支付」看一眼:有就付款,没有再重新开抢")
+            else:
+                print(f"  下单请求异常({hs} {field}): {resp},换下一个")
         print("  本轮无可订组合,0.8s后重拉矩阵...", flush=True)
         time.sleep(0.8)
     fail("2分钟内未抢到(时段全被占或未开放),明早再战或调低偏好")
@@ -426,13 +466,15 @@ def cmd_test_order(cfg, date, start_hour, n_hours, fields="any"):
     for field, slots in candidates({"hours": hours, "fields": fields.split(",")}, m):
         skus = [s["sku"] for s in slots]
         print(f"选定: {date} {field} {hours} sku={skus}")
-        resp = wx.create_order(skus)
-        print(f"响应: {json.dumps(resp, ensure_ascii=False)[:800]}")
-        if resp.get("code") == 200:
+        status, resp = place_order(wx, skus)
+        print(f"响应[{status}]: {json.dumps(resp, ensure_ascii=False, default=str)[:800]}")
+        if status == "ok":
             lst = resp["data"]["list"]
             announce_success(lst["order"]["order_no"], lst["item"],
                              lst["order"]["pay_price"])
             print(">>> 这是试验单!去小程序取消它(或等6分钟自动取消)")
+        elif status == "unknown":
+            fail(">>> 下单请求超时:试验单可能已经建成,去小程序「待支付」取消/核对")
         return
     fail("没找到连续可订的场地做试验")
 
@@ -571,7 +613,13 @@ def main():
         cmd_test_order(load_config(), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), fields)
         return
     cfg = load_config()
-    {"check": cmd_check, "snipe": cmd_snipe, "observe": cmd_observe}[cmd](cfg)
+    fn = {"check": cmd_check, "snipe": cmd_snipe, "observe": cmd_observe}.get(cmd)
+    if not fn:
+        fail(f"不认识的命令 {cmd}(可用: check / snipe / observe / test-order)")
+    try:
+        fn(cfg)
+    except KeyboardInterrupt:
+        print("\n[已停止] 手动中断。若中断的那一下正好在下单,去小程序「待支付」确认一下。")
 
 
 if __name__ == "__main__":

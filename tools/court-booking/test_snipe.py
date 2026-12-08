@@ -181,6 +181,207 @@ def test_expand_hours():
     except ValueError:
         pass
     print("[OK] expand_hours: 原有行为不变")
+# ---------------------------------------------------------------- 下单防重(2026-12-04 评审 P1)
+# 旧实现:下单超时后 with_retry 换新 request_id 再发——第一单若已成就是两单。
+# 现在 place_order:读超时=待核对不再发;连接层失败才重试,且沿用同一个 request_id。
+
+import requests  # noqa: E402
+import time  # noqa: E402
+
+
+class FakeClient:
+    """按剧本依次响应 create_order;记录每次的 request_id"""
+
+    def __init__(self, script):
+        self.script, self.rids, self.calls = list(script), [], 0
+
+    def create_order(self, skus, request_id=None):
+        self.calls += 1
+        self.rids.append(request_id)
+        r = self.script.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+def test_place_order():
+    ok = {"code": 200, "data": {}}
+    # 1) 读超时 = 请求已发出、可能已锁场:只发这一次,绝不重试
+    c = FakeClient([requests.exceptions.ReadTimeout("rt"), ok])
+    st, _ = snipe.place_order(c, ["a"])
+    assert st == "unknown" and c.calls == 1, (st, c.calls)
+    # 2) 连接层失败(没发出去):重试一次,两次是同一个 request_id
+    c = FakeClient([requests.exceptions.ConnectTimeout("ct"), ok])
+    st, _ = snipe.place_order(c, ["a"])
+    assert st == "ok" and c.calls == 2 and len(set(c.rids)) == 1 and c.rids[0], (st, c.rids)
+    # 3) 服务端明确拒绝:不重试,交给调用方换候选
+    c = FakeClient([{"code": 500, "message": "已被预订"}])
+    st, resp = snipe.place_order(c, ["a"])
+    assert st == "reject" and c.calls == 1 and resp["code"] == 500, (st, c.calls)
+    # 4) 两次都连不上:error(同一个 request_id)
+    c = FakeClient([requests.exceptions.ConnectionError("x"),
+                    requests.exceptions.ConnectionError("y")])
+    st, _ = snipe.place_order(c, ["a"])
+    assert st == "error" and c.calls == 2 and len(set(c.rids)) == 1, (st, c.calls)
+    print("[OK] place_order: 读超时=待核对不重发;连接失败同 request_id 重试;拒绝不重试")
+
+
+def test_create_order_request_id():
+    """HTTP 层:create_order 透传 request_id;不传则自生成;下单表单格式不变"""
+    wx = object.__new__(snipe.Wesais)
+    wx.business_id, wx.stadium_id = "10001939", "13256"
+    seen = {}
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"code": 200}
+
+    class Sess:
+        def post(self, url, data=None, timeout=None):
+            seen.update(url=url, data=dict(data), timeout=timeout)
+            return Resp()
+
+    wx.s = Sess()
+    wx.create_order(["skuA", "skuB"], request_id="RID123")
+    assert seen["data"]["request_id"] == "RID123", seen["data"]
+    assert seen["data"]["sku_slice"] == "skuA:1,skuB:1", seen["data"]  # 连场格式(2026-10-29 实证)
+    assert seen["url"].endswith("/shop/order/create") and seen["timeout"] == 6
+    wx.post("/x")
+    rid = seen["data"]["request_id"]
+    assert len(rid) == 32 and all(ch in "0123456789abcdef" for ch in rid), rid
+    print("[OK] create_order: request_id 透传/自生成,表单格式不变")
+
+
+# ---------------------------------------------------------------- 命令行备份通道(评审 P2)
+# 旧实现 cmd_snipe 启动即 NameError(snipe.expand_hours),且默认 fields=["any"] 被当字面场号。
+
+
+class FakeWx(snipe.Wesais):
+    """命令行/网页共用的假客户端(不打网络;test_web.py 也用)。
+    状态按 token 存在 FakeWx.state[token](每次 client_of 都会新建实例,状态跟 token 走):
+      orders    [(skus, request_id)]
+      script    每次下单的剧本:异常或响应;空=成功
+      released  目标日是否已在放场列表(False=还没放)
+      alive     False=date_list 报 40101(token 失效)
+      on_order  下单前的钩子(模拟"下单途中点了停止"等)
+    目标日已在放场列表 → 跳过等待直接匹配;9-11 锁死、11-13 可订 → 首选 1# 11:00-13:00。"""
+    date = "2099-01-03"
+    state = {}
+
+    def __init__(self, cfg=None, token=""):
+        self.token = (cfg or {}).get("token") or token
+        self.st = self.state.setdefault(self.token, {
+            "orders": [], "script": [], "n_matrix": 0, "n_date": 0,
+            "alive": True, "released": True, "on_order": None})
+
+    @classmethod
+    def reset(cls):
+        cls.state.clear()
+
+    def server_time(self):
+        return time.time()
+
+    def date_list(self):
+        self.st["n_date"] += 1
+        if not self.st["alive"]:
+            raise RuntimeError("getDateList 失败: 请重新登陆 (code=40101)")
+        return [self.date] if self.st["released"] else []
+
+    def matrix(self, date):
+        self.st["n_matrix"] += 1
+        locked = {(f, t) for f in ("1#", "2#") for t in ("09:00--10:00", "10:00--11:00")}
+        return mk_matrix(locked)
+
+    def create_order(self, skus, request_id=None):
+        self.st["orders"].append((tuple(skus), request_id))
+        if self.st["on_order"]:
+            self.st["on_order"](self)
+        if self.st["script"]:
+            r = self.st["script"].pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        return {"code": 200, "data": {"list": {
+            "order": {"order_no": f"T{len(self.st['orders'])}", "pay_price": "36.00"},
+            "item": [{"sku_info": "多功能馆羽毛球--1#", "pay_price": "36.00"}]}}}
+
+
+CLI_CFG = {"token": "t", "venue": {"business_id": "1", "stadium_id": "2", "ground_id": "3"},
+           "snipe": {"publish_hour": 9},
+           "mission": {"date": FakeWx.date,
+                       "wants": [{"hours": "09:00-12:00", "fields": ["any"]}]}}
+
+
+def _with_fake(fn):
+    """把 snipe.Wesais 换成 FakeWx、静音响铃、吞掉命令行输出,跑 fn()。
+    返回 (token='t' 的状态, 成功宣告列表, 被吞掉的输出)"""
+    import contextlib, io
+    saved = snipe.Wesais, snipe.announce_success
+    announced, buf = [], io.StringIO()
+    FakeWx.reset()
+    snipe.Wesais = FakeWx
+    snipe.announce_success = lambda *a: announced.append(a)
+    try:
+        with contextlib.redirect_stdout(buf):
+            fn()
+    finally:
+        snipe.Wesais, snipe.announce_success = saved
+    return FakeWx.state["t"], announced, buf.getvalue()
+
+
+def test_cmd_snipe_runs_and_orders():
+    def run():
+        snipe.cmd_snipe(dict(CLI_CFG, mission=dict(CLI_CFG["mission"])))  # 旧代码在这行 NameError
+    st, announced, _ = _with_fake(run)
+    assert announced, "应宣告成功"
+    assert [o[0] for o in st["orders"]] == [("S-1#-11:00--12:00", "S-1#-12:00--13:00")], \
+        f"默认 any 应抢到 1# 11:00-13:00,实际 {st['orders']}"
+    assert st["orders"][0][1], "下单应带 request_id"
+    print("[OK] cmd_snipe: 命令行通道跑通,默认 any 不再被当字面场号(1# 11:00-13:00)")
+
+
+def test_cmd_snipe_ignores_stale_mission_date():
+    """config.json 里上次网页版留下的 mission.date 过期了 → 忽略,走自动推导"""
+    def run():
+        cfg = dict(CLI_CFG, mission={"date": "2020-01-01",
+                                     "wants": [{"hours": "09:00-12:00", "fields": ["any"]}]})
+        saved = snipe.next_snipe_day
+        snipe.next_snipe_day = lambda now=None: (None, FakeWx.date, "周六")
+        try:
+            snipe.cmd_snipe(cfg)
+        finally:
+            snipe.next_snipe_day = saved
+    st, announced, _ = _with_fake(run)
+    assert announced and st["orders"], "过期 mission.date 不该导致失败"
+    print("[OK] cmd_snipe: 过期 mission.date 自动忽略")
+
+
+def test_cmd_snipe_timeout_stops():
+    """命令行下单读超时:不再换候选硬试,直接停下提示去小程序核对"""
+    def run():
+        FakeWx.state.setdefault("t", {"orders": [], "script": [], "n_matrix": 0, "n_date": 0,
+                                      "alive": True, "released": True, "on_order": None})
+        FakeWx.state["t"]["script"] = [requests.exceptions.ReadTimeout("rt"), {"code": 200}]
+        try:
+            snipe.cmd_snipe(dict(CLI_CFG, mission=dict(CLI_CFG["mission"])))
+            raise AssertionError("读超时应当 sys.exit")
+        except SystemExit:
+            pass
+    st, _, out = _with_fake(run)
+    assert "待支付" in out, out[-300:]
+    assert len(st["orders"]) == 1, "读超时后不该再下单"
+    print("[OK] cmd_snipe: 读超时 → 停下提示核对,不再重发")
+
+
+def test_cmd_check_without_mission():
+    """config.json 没有 mission(或只有过期日期)时 check 不该 KeyError"""
+    def run():
+        snipe.cmd_check({"token": "t"})  # 旧代码:KeyError: 'mission'
+    _with_fake(run)
+    print("[OK] cmd_check: 缺 mission 不崩")
 
 
 if __name__ == "__main__":
@@ -195,4 +396,10 @@ if __name__ == "__main__":
     test_windows_weekday_morning_all_free_price()
     test_zone_summary()
     test_expand_hours()
+    test_place_order()
+    test_create_order_request_id()
+    test_cmd_snipe_runs_and_orders()
+    test_cmd_snipe_ignores_stale_mission_date()
+    test_cmd_snipe_timeout_stops()
+    test_cmd_check_without_mission()
     print("\n全部通过 ✓")
