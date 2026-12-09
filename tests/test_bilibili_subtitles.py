@@ -465,6 +465,36 @@ def test_extract_video_falls_back_from_impersonation_on_non_network_error(monkey
     assert any("退回默认连接" in w for w in video.warnings)
 
 
+def test_generate_rows_cancels_at_stage_boundary_when_batch_deleted(monkeypatch, tmp_path):
+    """批次被 X 删除后,正在跑的这集在"转写前"自己退(线程杀不死),不再白转一小时(2026-12-09 两路并转)。"""
+    import direct_generate
+
+    state = {"cancelled": False, "transcribed": 0, "downloaded": 0}
+
+    def fake_download(url, temp_dir, browser):
+        state["downloaded"] += 1
+        path = Path(temp_dir) / "source.m4a"
+        path.write_bytes(b"audio-bytes")
+        state["cancelled"] = True  # 下载期间用户把批次删了
+        return path, {"title": "t"}
+
+    def fake_transcribe(audio_path, model_name, log=None, **kwargs):
+        state["transcribed"] += 1
+        return []
+
+    monkeypatch.setattr(direct_generate, "download_audio", fake_download)
+    monkeypatch.setattr(direct_generate, "transcribe_audio", fake_transcribe)
+
+    with pytest.raises(RuntimeError, match="批次已删除,转写前取消"):
+        direct_generate.generate_rows_from_audio(VIDEO_URL, should_cancel=lambda: state["cancelled"])
+
+    assert state == {"cancelled": True, "transcribed": 0, "downloaded": 1}
+    # 开跑前就已删除:连下载都不做
+    with pytest.raises(RuntimeError, match="批次已删除,下载前取消"):
+        direct_generate.generate_rows_from_audio(VIDEO_URL, should_cancel=lambda: True)
+    assert state["downloaded"] == 1
+
+
 def test_download_audio_raises_last_network_error_after_max_attempts(monkeypatch, tmp_path):
     import types
 

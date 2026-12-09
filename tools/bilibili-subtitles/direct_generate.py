@@ -613,9 +613,16 @@ def generate_rows_from_audio(
     browser: str = "none",
     model_name: str = "small.en",
     log: Callable[[str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> AudioPipelineResult:
-    """复用本地转写，或下载临时音频识别并保存结果；网页模式与 CLI 共用。"""
+    """复用本地转写，或下载临时音频识别并保存结果；网页模式与 CLI 共用。
+    should_cancel():所属批次已被删除时返回 True——线程杀不死,只能在阶段边界(下载前、转写前)自己退。
+    2026-12-09 踩坑:删批次时 p3 已开转,随后新建批次又转同一个 p3,两路并转互相拖慢。"""
     say = log or (lambda message: print(message, flush=True))
+
+    def cancel_check(stage: str) -> None:
+        if should_cancel is not None and should_cancel():
+            raise RuntimeError(f"批次已删除,{stage}取消")
     from translation_store import default_store
     store = default_store()
     normalized_url = core.normalize_bilibili_url(url)
@@ -637,11 +644,13 @@ def generate_rows_from_audio(
                 return result
         except (KeyError, TypeError, ValueError):
             say('      转写缓存格式无效，将重新识别')
+    cancel_check("下载前")
     say("[2/5] 下载临时音频（最终不会保留）")
     with tempfile.TemporaryDirectory(prefix="bili-subtitle-") as temp:
         audio_path, info = download_audio(url, Path(temp), browser)
         size_mb = audio_path.stat().st_size / 1024 / 1024
         say(f"      音频：{audio_path.suffix} · {size_mb:.1f} MB")
+        cancel_check("转写前")
         captions = transcribe_audio(audio_path, model_name, log=say)
     result = AudioPipelineResult(
         title=str(info.get("title") or "B站视频"),

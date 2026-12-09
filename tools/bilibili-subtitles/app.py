@@ -822,7 +822,8 @@ def _start_batch_thread(batch: batch_core.Batch) -> bool:
             print(f"[batch {batch.batch_id}] {message}", flush=True)
 
         def _pipeline(url: str):
-            return TRANSCRIBE_PIPELINE(url, "none", "small.en", log=_say_dummy)
+            return TRANSCRIBE_PIPELINE(url, "none", "small.en", log=_say_dummy,
+                                       should_cancel=lambda: batch.batch_id in _BATCH_CANCELLED)
 
         def _job_factory(item, result):
             url = f"{batch.source_url}?p={item.p}"
