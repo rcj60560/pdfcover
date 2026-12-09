@@ -11,6 +11,7 @@
   python snipe.py test-order 2026-10-30 15 2   试验下单:指定日期/起始时/小时数(不付款,6分钟自动取消)
 """
 import json
+import re
 import sys
 import time
 import uuid
@@ -228,6 +229,33 @@ def summarize(cells, hours):
     return {h: bucket_counts(cells, h) for h in hours_of_range(hours)}
 
 
+def cell_symbol(v):
+    """一个格子的单字状态:锁=0元已锁 假=0元未锁 可=有价可订 占=有价已占"""
+    if v["p"] == "0.00":
+        return "锁" if (v["lock"] or v["st"]) else "假"
+    return "可" if v["ok"] else "占"
+
+
+def court_grid(cells, hours):
+    """各场地 × 各整点小时段的单字状态表(多行文本)。证据报告和日志都用它——
+    "每块场地是什么状态"一眼看得出来,不用翻 JSON。"""
+    hs = hours_of_range(hours)
+    grid = {}
+    for key, v in cells.items():
+        c, t = key.split("|", 1)
+        grid[(c, t[:5])] = cell_symbol(v)
+
+    def court_key(c):
+        num = re.sub(r"\D", "", c)
+        return (int(num) if num else 0, c)
+
+    lines = ["      " + " ".join(h[:2] for h in hs)
+             + "   锁=0元已锁 假=0元未锁 可=有价可订 占=有价已占 ·=无此格"]
+    for c in sorted({c for c, _ in grid}, key=court_key):
+        lines.append(f"{c:>5} " + " ".join(f" {grid.get((c, h), '·')} " for h in hs))
+    return "\n".join(lines)
+
+
 def fmt_server_time(ts):
     """服务器时间戳 → "2026-12-10 09:00:00.439\""""
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
@@ -322,6 +350,10 @@ def write_report(path, date, hours, venue, entries, release=None):
                for h in hs]
         lines.append(f"| {e['time'][11:23]} | {fmt_elapsed(e.get('el'))} | " + " | ".join(row) + " |")
     first, last = entries[0], entries[-1]
+    for title, e in (("首帧", first), ("最后一次快照", last)):
+        if e.get("cells"):
+            lines += ["", f"## 各场地状态({title} {e['time']})", "", "```text",
+                      court_grid(e["cells"], hours), "```"]
     lines += ["", "## 结论(只由上表推出)", ""]
     for h in hs:
         c0 = first["summary"].get(h, {})
@@ -764,6 +796,8 @@ def observe(cfg, date=None, out_dir=None, after_seconds=120, log=print, hours="0
                       "kind": "diff", "summary": entry["summary"], "changes": diff})
         prev = cells
         sleep(0.5 if el < 30 else 2.0)
+    if records:
+        records[-1] = entry  # 最后一条带全部格子:报告里要出"最后一次快照"的逐场状态
 
     # 分析:9-11(0元格)是否曾可订;11-12 秒杀进度
     def hour_of(key):

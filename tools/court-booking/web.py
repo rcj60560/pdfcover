@@ -316,6 +316,9 @@ def take_evidence(m, date, hours, cfg, release_epoch, release, tag):
                            snipe.read_jsonl(paths["timeline"]), release)
         if tag == "first":
             log(f"[取证] 报告 {paths['report'].name}:态势每变一次自动更新,抢完后台再定点续拍")
+        if tag in ("first", "round"):  # 逐场状态直接进日志:页面上就能看每块场地是什么状态
+            for line in snipe.court_grid(cells, hours).splitlines():
+                log(f"[取证] {line}")
     except Exception as ex:
         log(f"[取证] 留证失败({ex})——不影响抢场")
 

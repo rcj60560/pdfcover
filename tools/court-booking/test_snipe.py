@@ -7,6 +7,7 @@
 """
 import copy
 import json
+import re
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -479,7 +480,29 @@ def test_first_frame_and_report():
     assert "仍有 2 格是 0 元,有价可订 0 格" in text and "放场后 30.0 分钟" in text, text
     assert text.count("首帧有价可订 2 格") == 2 and text.count("1.0 分钟)全部被订走") == 2, text
     assert "stadium_id=2" in text and "第 3 次探测" in text
+    assert "## 各场地状态(首帧 " in text and "## 各场地状态(最后一次快照 " in text, text
+    last = text[text.index("## 各场地状态(最后一次快照"):]  # 最后一帧:2# 的 11-13 被订走
+    assert re.search(r"^\s+2#\s+锁\s+锁\s+占\s+占", last, re.M), last[:300]
     print("[OK] 首帧/时间线/报告:原始字段齐全,结论只由数据推出")
+
+
+def test_court_grid():
+    """逐场状态表:每块场地一行、每个整点一列,单字状态;场地按号数排,缺格记 ·"""
+    lines = snipe.court_grid(snipe.matrix_cells(weekend_matrix()), "09:00-12:00").splitlines()
+    assert lines[0].split()[:4] == ["09", "10", "11", "12"] and "锁=0元已锁" in lines[0], lines[0]
+    assert lines[1].split() == ["1#", "锁", "锁", "可", "可"], lines[1]
+    assert lines[2].split() == ["2#", "锁", "锁", "可", "可"], lines[2]
+    m = weekend_matrix()
+    m["slots"][("2#", "11:00--12:00")]["lock_status"] = 206          # 被订走 → 占
+    m["slots"][("1#", "09:00--10:00")].update(is_lock=False, lock_status=0)  # 假窗口 → 假
+    del m["slots"][("1#", "12:00--13:00")]                             # 缺格 → ·
+    m["fields"].append("10#")
+    m["slots"][("10#", "09:00--10:00")] = mk_slot("10#", "09:00--10:00", price="0.00", lock=True)
+    lines = snipe.court_grid(snipe.matrix_cells(m), "09:00-12:00").splitlines()
+    assert lines[1].split() == ["1#", "假", "锁", "可", "·"], lines[1]
+    assert lines[2].split() == ["2#", "锁", "锁", "占", "可"], lines[2]
+    assert lines[3].split() == ["10#", "锁", "·", "·", "·"], lines[3]
+    print("[OK] 逐场状态表:锁/假/可/占/·,场地按号数排")
 
 
 class FakeClock:
@@ -540,6 +563,7 @@ def test_observe_records_evidence():
     report = (out / f"{FakeWx.date}-report.md").read_text(encoding="utf-8")
     assert report.count("首帧全部是 0 元(已锁 2、未锁 0)") == 2, report
     assert report.count("全部被订走") == 2, report  # 11 点、12 点两个点段
+    assert "## 各场地状态(最后一次快照 " in report, report  # 观察记录最后一条带全部格子
     assert any("人读报告" in x for x in logs), logs[-3:]
     print("[OK] 取证观察:等到放场→密集快照→结论'放场即锁'+人读报告")
 
@@ -563,6 +587,7 @@ if __name__ == "__main__":
     test_cmd_snipe_timeout_stops()
     test_cmd_check_without_mission()
     test_evidence_cells_and_summary()
+    test_court_grid()
     test_first_frame_and_report()
     test_observe_records_evidence()
     print("\n全部通过 ✓")

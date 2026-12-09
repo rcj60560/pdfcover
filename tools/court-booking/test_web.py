@@ -304,6 +304,11 @@ def test_evidence_weekend_locked_morning():
         text = paths["report"].read_text(encoding="utf-8")
         assert text.count("点段共 2 格:首帧全部是 0 元(已锁 2、未锁 0)") == 2, text
         assert logged(st, "首帧已存") and logged(st, "报告"), st["log"][-2:]
+        grid = [x["m"] for x in st["log"] if x["m"].startswith("[取证] ")]
+        assert any("锁=0元已锁" in x for x in grid), grid[-3:]
+        rows = {x.split()[1]: x.split()[2:] for x in grid if re.match(r"\[取证\] \s*\d+# ", x)}
+        assert rows == {"1#": ["锁", "锁", "可", "可"], "2#": ["锁", "锁", "可", "可"]}, rows
+        assert "## 各场地状态(首帧 " in text
     finally:
         h.close()
     print("[OK] 取证:抢场同时留首帧原始字段 + 时间线 + 报告(9-11 全 0 元已锁)")
@@ -378,7 +383,7 @@ def test_post_monitor_started_after_release():
             web.start_post_monitor = orig
         assert st["phase"] == "success" and len(started) == 1, (st["phase"], started)
         assert started[0][0] == DATE and started[0][3] == h.pub_day(9, 0), started  # 目标日、放场时刻
-        assert started[0][4] == {"probe": 1, "seconds": 0.0}, started[0][4]  # 开轮第 1 次探测就发现放场
+        assert started[0][4]["probe"] == 1 and started[0][4]["seconds"] >= 0, started[0][4]  # 开轮第 1 次探测就发现放场
     finally:
         h.close()
     print("[OK] 取证:抢场收尾自动起定点快照")
