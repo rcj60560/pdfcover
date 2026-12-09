@@ -404,8 +404,9 @@ def test_suspend_during_wait_is_recorded():
         late_m = ts.weekend_matrix()
         web.take_evidence(late_m, DATE, "09:00-12:00", h.cfg, web.server_now() - 186.5, None, "first")
         assert logged(web.STATE, "首帧是放场后 186 秒才拍到的,不是放场瞬间"), web.STATE["log"][-3:]
-        web.check_suspend(time.time() - 31, 30)  # 没超宽限就不报
-        assert not any("实际过了 31 秒" in x["m"] for x in web.STATE["log"])
+        n_warn = sum("电脑中途睡眠" in x["m"] for x in web.STATE["log"])
+        web.check_suspend(time.time() - 30.01, 30)  # 只比计划多 0.01 秒,没超宽限(本用例里是 0.02):不报
+        assert sum("电脑中途睡眠" in x["m"] for x in web.STATE["log"]) == n_warn
     finally:
         h.close()
     print("[OK] 电脑中途睡眠:日志[警告]+红条;放场行写距放场时刻;首帧晚了在报告里标明")
