@@ -385,6 +385,86 @@ def test_download_audio_switches_to_impersonation_after_network_kill(monkeypatch
     assert extractor.NETWORK_NEEDS_IMPERSONATION is True
 
 
+def test_download_audio_bypasses_system_proxy(monkeypatch, tmp_path):
+    """B 站直连,不跟系统代理:抓包工具(Fiddler)开着时是系统代理,HTTPS 被它解密后
+    curl_cffi 报 curl(60),整批下不动(2026-12-08/09 两次)。"""
+    import direct_generate
+
+    seen, captured = _install_fake_ytdlp_download(monkeypatch, AUDIO_INFO, tmp_path)
+
+    direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+
+    assert captured["proxy"] == ""
+
+
+def _fake_ytdlp_no_formats_on_impersonation(attempts, captured, info, tmp_path):
+    """指纹路径一律 No video formats found(2026-12-09 B 站实测),默认连接正常。"""
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            self.impersonating = "impersonate" in options
+            captured.clear()
+            captured.update(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download):
+            attempts.append(self.impersonating)
+            if self.impersonating:
+                raise RuntimeError("ERROR: [BiliBili] BV1x: No video formats found!")
+            return copy.deepcopy(info)
+
+        def process_ie_result(self, candidate, download):
+            (tmp_path / "source.m4a").write_bytes(b"audio-bytes")
+
+    fake = types.ModuleType("yt_dlp")
+    fake.YoutubeDL = FakeYoutubeDL
+    return fake
+
+
+def test_download_audio_falls_back_from_impersonation_on_non_network_error(monkeypatch, tmp_path):
+    """进程锁在指纹模式(早先一次 SSL 报错)、而指纹这条路取不到数据:退回默认连接,开关复位。"""
+    import cdn_mirrors
+    import direct_generate
+    import extractor
+
+    monkeypatch.setattr(extractor, "NETWORK_NEEDS_IMPERSONATION", True)
+    monkeypatch.setattr(extractor, "chrome_impersonation", lambda: ("FAKE_TARGET", "chrome146"))
+    monkeypatch.setattr(extractor, "RETRY_SLEEP_SEC", 0)
+    monkeypatch.setattr(cdn_mirrors, "probe_reachable", lambda **kwargs: [])
+    attempts, captured = [], {}
+    monkeypatch.setitem(sys.modules, "yt_dlp",
+                        _fake_ytdlp_no_formats_on_impersonation(attempts, captured, AUDIO_INFO, tmp_path))
+
+    direct_generate.download_audio(VIDEO_URL, tmp_path, "none")
+
+    assert attempts == [True, False]
+    assert extractor.NETWORK_NEEDS_IMPERSONATION is False
+    assert captured["proxy"] == ""
+
+
+def test_extract_video_falls_back_from_impersonation_on_non_network_error(monkeypatch):
+    """字幕提取同理:指纹路径 No video formats → 回默认连接;两条路都不跟系统代理。"""
+    import extractor
+
+    monkeypatch.setattr(extractor, "NETWORK_NEEDS_IMPERSONATION", True)
+    monkeypatch.setattr(extractor, "chrome_impersonation", lambda: ("FAKE_TARGET", "chrome146"))
+    monkeypatch.setattr(extractor, "RETRY_SLEEP_SEC", 0)
+    attempts, captured = [], {}
+    monkeypatch.setitem(sys.modules, "yt_dlp", _fake_ytdlp_no_formats_on_impersonation(
+        attempts, captured, {"title": "t", "duration": 1.0}, None))
+
+    video = extract_video(VIDEO_URL)
+
+    assert attempts == [True, False] and video.title == "t"
+    assert extractor.NETWORK_NEEDS_IMPERSONATION is False
+    assert captured["proxy"] == "" and "impersonate" not in captured
+    assert any("退回默认连接" in w for w in video.warnings)
+
+
 def test_download_audio_raises_last_network_error_after_max_attempts(monkeypatch, tmp_path):
     import types
 

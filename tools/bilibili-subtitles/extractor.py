@@ -147,6 +147,14 @@ def note_network_blocked() -> None:
     NETWORK_NEEDS_IMPERSONATION = True
 
 
+def note_network_normal() -> None:
+    """指纹路径拿到的是"非网络类"失败(如 No video formats found):问题不在线路而在指纹这条路,
+    进程级开关复位、后续回到默认连接。2026-12-09:B 站对 curl_cffi 指纹一律取不到格式,而进程
+    因早先一次 SSL 报错一直锁在指纹模式,整批全败。"""
+    global NETWORK_NEEDS_IMPERSONATION
+    NETWORK_NEEDS_IMPERSONATION = False
+
+
 def chrome_impersonation() -> tuple[Any, str | None]:
     """(yt-dlp 的 ImpersonateTarget, curl_cffi 的 impersonate 名)。
 
@@ -263,6 +271,9 @@ def extract_video(url: str, cookie_browser: str = "none") -> ExtractedVideo:
         "retries": 2,
         "extractor_retries": 2,
         "cachedir": False,
+        # B 站直连,不跟系统代理:抓包工具(Fiddler)开着时是系统代理,HTTPS 被它解密,
+        # curl_cffi 的 CA 包不认它的根证书 → curl(60),整批下不动(2026-12-08/09 两次)
+        "proxy": "",
     }
     if browser != "none":
         # yt-dlp 官方接口格式：(browser, profile, keyring, container)
@@ -284,9 +295,16 @@ def extract_video(url: str, cookie_browser: str = "none") -> ExtractedVideo:
             raw_info = _attempt(options)
             break
         except Exception as exc:
-            if not _connection_killed(str(exc)):
+            killed = _connection_killed(str(exc))
+            if not killed and "impersonate" not in options:
                 raise ExtractionError(_friendly_error(exc, browser)) from exc
             last_error = exc
+            if not killed:
+                # 指纹路径拿到"非网络类"失败:退回默认连接再试,不让进程一条道走到黑
+                note_network_normal()
+                options.pop("impersonate", None)
+                logger.warnings.append("Chrome 指纹路径取不到数据，已退回默认连接重试")
+                continue
             note_network_blocked()
             if "impersonate" not in options and _apply_chrome_impersonate(options):
                 # 部分网络会掐非最新Chrome的TLS指纹,连接被中止时自动换Chrome指纹重试

@@ -417,6 +417,7 @@ def _yt_dlp_options(browser: str) -> dict:
         "socket_timeout": 30,
         "retries": 5,
         "fragment_retries": 5,
+        "proxy": "",  # B 站直连,不跟系统代理(Fiddler 抓包时 HTTPS 被解密,curl_cffi 不认它的证书)
     }
     if browser != "none":
         options["cookiesfrombrowser"] = (browser, None, None, None)
@@ -464,7 +465,12 @@ def _extract_info(options: dict, url: str) -> dict:
                 return downloader.extract_info(normalized, download=False)
         except Exception as exc:
             if not _connection_killed(str(exc)):
-                raise
+                if "impersonate" not in opts:
+                    raise
+                # 指纹路径拿到"非网络类"失败(如 No video formats):复位开关,下一轮回默认连接
+                extractor.note_network_normal()
+                last_error = exc
+                continue
             last_error = exc
             extractor.note_network_blocked()  # 下一轮一开始就带指纹
             if attempt < extractor.NETWORK_ATTEMPTS - 1:
