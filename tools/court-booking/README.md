@@ -12,6 +12,8 @@
 | `run_snipe.bat` / `python snipe.py snipe` | 命令行备份通道 |
 | `run_observe.bat` / `python snipe.py observe` | 取证观察（不下单，见下） |
 
+换电脑（拉代码后第一次）：`pip install -r requirements.txt`；把 `config.example.json` 复制成 `config.json`，贴进 token（`config.json` 不进 git）。抢场期间工具自己保持电脑唤醒（屏幕可以关），合盖仍会睡。
+
 ## 网页版流程
 
 1. 贴 N 个 token（主号+小号+…，各点「检测」变绿）

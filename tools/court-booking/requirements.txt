@@ -1,0 +1,4 @@
+flask>=3.0
+requests>=2.31
+# 可选:真浏览器走查页面用 python e2e_page.py,需要
+#   pip install playwright && python -m playwright install chromium
