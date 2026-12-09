@@ -480,6 +480,12 @@ def test_first_frame_and_report():
     assert "仍有 2 格是 0 元,有价可订 0 格" in text and "放场后 30.0 分钟" in text, text
     assert text.count("首帧有价可订 2 格") == 2 and text.count("1.0 分钟)全部被订走") == 2, text
     assert "stadium_id=2" in text and "第 3 次探测" in text
+    assert "注意:首帧是放场后" not in text  # 首帧 0.4 秒 = 准时,不该有"晚了"的提示
+    late = snipe.write_report(out / "late.md", FakeWx.date, "09:00-12:00", venue,
+                              [snipe.timeline_entry(c0, "09:00-12:00", trig + 186.5, 186.5, "first")],
+                              {"probe": 1, "seconds": 0.1})
+    late_text = late.read_text(encoding="utf-8")
+    assert "**注意:首帧是放场后 3.1 分钟才拍到的,不是放场瞬间**" in late_text, late_text[:700]
     assert "## 各场地状态(首帧 " in text and "## 各场地状态(最后一次快照 " in text, text
     last = text[text.index("## 各场地状态(最后一次快照"):]  # 最后一帧:2# 的 11-13 被订走
     assert re.search(r"^\s+2#\s+锁\s+锁\s+占\s+占", last, re.M), last[:300]

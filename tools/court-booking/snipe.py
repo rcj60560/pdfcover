@@ -348,6 +348,11 @@ def write_report(path, date, hours, venue, entries, release=None):
     if release:
         lines.append(f"- 放场探测:开轮后第 {release.get('probe')} 次探测发现目标日进入可订日期列表,"
                      f"距开轮 {release.get('seconds')} 秒")
+    first_el = entries[0].get("el")
+    if first_el is not None and first_el > 30:
+        lines.append(f"- **注意:首帧是放场后 {fmt_elapsed(first_el)}才拍到的,不是放场瞬间**;"
+                     f"放场后头 {fmt_elapsed(first_el)}没有数据(通常是电脑中途睡眠或开抢晚了,见日志)"
+                     f"——本报告只能说明从 {entries[0]['time'][11:19]} 起的状态")
     # 表格只列"有信息量"的行:首帧、每次变化、定点快照、最后一帧;密集观察里连续相同的帧并成一行
     rows = []
     for i, e in enumerate(entries):

@@ -68,7 +68,8 @@ class Harness:
         web.STOP = FastStop()
         web.WORKER = None
         self.saved = (web.client_of, web.load_cfg, web.save_cfg, web.LOG_DIR, web.EVID_DIR,
-                      web.RECHECK_S, web.server_now, snipe.Wesais, web.POST_SNAPSHOT_S)
+                      web.RECHECK_S, web.server_now, snipe.Wesais, web.POST_SNAPSHOT_S,
+                      web.SUSPEND_GRACE_S)
         self.dir = Path(tempfile.mkdtemp(prefix="court-booking-test-"))
         web.LOG_DIR = web.EVID_DIR = self.dir
         web.POST_SNAPSHOT_S = ()  # 定点快照要真等 1~30 分钟,默认关;单独的用例里打开
@@ -79,7 +80,8 @@ class Harness:
 
     def close(self):
         (web.client_of, web.load_cfg, web.save_cfg, web.LOG_DIR, web.EVID_DIR,
-         web.RECHECK_S, web.server_now, snipe.Wesais, web.POST_SNAPSHOT_S) = self.saved
+         web.RECHECK_S, web.server_now, snipe.Wesais, web.POST_SNAPSHOT_S,
+         web.SUSPEND_GRACE_S) = self.saved
         FakeWx.reset()
 
     def start(self, date=DATE, fields=("any", "any")):
@@ -366,6 +368,49 @@ def test_post_monitor_snapshots():
     print("[OK] 取证:抢完后台定点续拍(1/3/5/10/15/20/30 分钟),时间线与报告同步")
 
 
+class DozingStop(FastStop):
+    """第一次 wait() 多睡一会儿,模拟电脑睡眠把进程挂起"""
+
+    def __init__(self, doze):
+        super().__init__()
+        self.doze = doze
+
+    def wait(self, t=None):
+        planned = min(t if t is not None else 0.05, 0.05)
+        if self.doze:
+            time.sleep(self.doze)
+            self.doze = 0
+        return self.flag.wait(planned)
+
+
+def test_suspend_during_wait_is_recorded():
+    """等待期电脑睡了一下:日志打[警告]并出红条;发现放场那行写"距放场时刻 N 秒";
+    首帧晚了也在日志和报告里点明——事后才分得清"没准时"和"场地锁着"(2026-12-09)"""
+    h = Harness(mk_cfg(("A",)))
+    try:
+        FakeWx.prep("A", released=False, release_after=3)
+        FakeWx.matrix_fn = lambda date: ts.weekend_matrix()
+        # 离放场还有 0.3 秒(真实速度):这一次等计划 0.3 秒,实际被"睡眠"拖到 0.5 秒以上
+        h.warp_clock(h.pub_day(9, 0) - 5.3, speed=1)
+        web.SUSPEND_GRACE_S = 0.02
+        web.STOP = DozingStop(doze=0.5)
+        h.start()
+        st = h.join()
+        assert st["phase"] == "success", st["log"]
+        assert logged(st, "电脑中途睡眠/被挂起"), [x["m"] for x in st["log"] if "警告" in x["m"]]
+        assert "睡眠/被挂起" in (st["alarm"] or ""), st["alarm"]
+        assert any("距 01-01 09 点放场时刻" in x["m"] and "开轮后" in x["m"] for x in st["log"]), st["log"][:6]
+        # 首帧晚了(放场后 186 秒才拍到):日志和报告都要点明"不是放场瞬间"
+        late_m = ts.weekend_matrix()
+        web.take_evidence(late_m, DATE, "09:00-12:00", h.cfg, web.server_now() - 186.5, None, "first")
+        assert logged(web.STATE, "首帧是放场后 186 秒才拍到的,不是放场瞬间"), web.STATE["log"][-3:]
+        web.check_suspend(time.time() - 31, 30)  # 没超宽限就不报
+        assert not any("实际过了 31 秒" in x["m"] for x in web.STATE["log"])
+    finally:
+        h.close()
+    print("[OK] 电脑中途睡眠:日志[警告]+红条;放场行写距放场时刻;首帧晚了在报告里标明")
+
+
 def test_keep_awake_during_run():
     """抢场线程起跑即阻止系统睡眠(线程结束自动解除);定点快照线程开头开、结尾关"""
     h = Harness(mk_cfg(("A",)))
@@ -436,6 +481,7 @@ if __name__ == "__main__":
     test_evidence_weekend_locked_morning()
     test_timeline_records_changes()
     test_post_monitor_snapshots()
+    test_suspend_during_wait_is_recorded()
     test_keep_awake_during_run()
     test_post_monitor_started_after_release()
     test_page_ids_exist()

@@ -33,6 +33,7 @@ STOP = threading.Event()
 WORKER = None
 
 RECHECK_S = 300  # 等待期间 token 复验间隔
+SUSPEND_GRACE_S = 5.0  # 一次等待比计划多出这么多秒,判定为进程被挂起(电脑睡眠)
 
 
 def log(msg):
@@ -68,6 +69,17 @@ def client_of(cfg, acc):
 
 def server_now():
     return time.time() + STATE.get("offset", 0.0)
+
+
+def check_suspend(waited_from, planned):
+    """一次等待实际耗时远超计划 = 进程中途被系统挂起(电脑睡眠/休眠)。必须留下记录:
+    否则事后分不清"没抢到"是电脑睡了没准时,还是场地本来就锁着(2026-12-09 的疑问)。"""
+    gap = time.time() - waited_from
+    if gap > planned + SUSPEND_GRACE_S:
+        msg = (f"[警告] 这一次等计划 {planned:.0f} 秒,实际过了 {gap:.0f} 秒——电脑中途睡眠/被挂起,"
+               f"这期间没人算,可能错过放场")
+        log(msg)
+        STATE["alarm"] = f"电脑刚才睡眠/被挂起了 {gap:.0f} 秒,期间可能错过放场——看日志"
 
 
 # ---------------------------------------------------------------- 页面
@@ -307,6 +319,9 @@ def take_evidence(m, date, hours, cfg, release_epoch, release, tag):
                       if cells[k]["p"] == "0.00" and (cells[k]["lock"] or cells[k]["st"])]
             opened = [k for k in morning
                       if cells[k]["p"] == "0.00" and not (cells[k]["lock"] or cells[k]["st"])]
+            if el is not None and el > 30:
+                log(f"[取证] 注意:首帧是放场后 {el:.0f} 秒才拍到的,不是放场瞬间——"
+                    f"放场后头 {el:.0f} 秒没有数据(电脑中途睡眠或开抢晚了,看上面的警告)")
             log(f"[取证] 首帧已存 {paths['first'].name}(服务器时间 {snipe.fmt_server_time(now_s)}):"
                 f"9-11 点共 {len(morning)} 格 = 0元已锁 {len(locked)} + 0元未锁 {len(opened)}"
                 f" + 有价 {len(morning) - len(locked) - len(opened)}")
@@ -415,8 +430,10 @@ def worker(cfg, date, accs, hours):
                 remain = STATE["trigger_at"] - server_now()
                 if remain <= 0:
                     break
-                if STOP.wait(min(remain, 30)):
+                planned, waited_from = min(remain, 30), time.time()
+                if STOP.wait(planned):
                     return finish("stopped")
+                check_suspend(waited_from, planned)
                 if time.time() - last_check > RECHECK_S:  # 等待期 token 复验
                     last_check = time.time()
                     fresh = accounts_of(load_cfg())  # 重读config:换过token自动生效
@@ -449,9 +466,11 @@ def worker(cfg, date, accs, hours):
                 n += 1
                 try:
                     if date in wx_main().date_list():
-                        release = {"probe": n, "seconds": round(server_now() - t0, 1)}
-                        log(f"[!!] {date} 放场!第{n}次探测,"
-                            f"耗时{server_now() - t0:.1f}s")
+                        now_s = server_now()
+                        release = {"probe": n, "seconds": round(now_s - t0, 1)}
+                        late = "" if release_epoch is None else \
+                            f",距 {trig:%m-%d %H} 点放场时刻 {now_s - release_epoch:.1f} 秒"
+                        log(f"[!!] {date} 放场!第{n}次探测,开轮后 {now_s - t0:.1f} 秒{late}")
                         break
                 except Exception as ex:
                     log(f"探测异常({ex}),继续")
@@ -462,7 +481,9 @@ def worker(cfg, date, accs, hours):
                 interval = sc.get("fast_interval_ms", 350) / 1000 \
                     if server_now() - t0 < sc.get("fast_seconds", 30) \
                     else sc.get("slow_interval_ms", 1000) / 1000
+                waited_from = time.time()
                 STOP.wait(interval)
+                check_suspend(waited_from, interval)
             if STOP.is_set():
                 return finish("stopped")
             STATE["phase"] = "matching"
