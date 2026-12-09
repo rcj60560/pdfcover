@@ -327,21 +327,26 @@ def post_monitor(date, hours, cfg, release_epoch, release, make_client):
     """抢场结束后的定点取证:放场后 1/3/5/10/15/20/30 分钟各拍一次矩阵
     (共 7 个请求),续写时间线和报告——证明那批格子过了半小时还是锁的。"""
     paths = snipe.evidence_paths(EVID_DIR, date)
-    for off in POST_SNAPSHOT_S:
-        try:
-            remain = release_epoch + off - server_now()
-            while remain > 0:
-                time.sleep(min(remain, 30))
+    snipe.keep_awake()  # 定点快照的这半小时里也别让电脑睡(结束时解除)
+    try:
+        for off in POST_SNAPSHOT_S:
+            try:
                 remain = release_epoch + off - server_now()
-            m = make_client().matrix(date)
-            now_s = server_now()
-            snipe.append_jsonl(paths["timeline"], snipe.timeline_entry(
-                snipe.matrix_cells(m), hours, now_s, now_s - release_epoch, "post"))
-            snipe.write_report(paths["report"], date, hours, cfg.get("venue"),
-                               snipe.read_jsonl(paths["timeline"]), release)
-            log(f"[取证] 放场后 {snipe.fmt_elapsed(off)}快照:目标区[{hours}] {snipe.zone_summary(hours, m)}")
-        except Exception as ex:
-            log(f"[取证] 放场后 {snipe.fmt_elapsed(off)}快照失败({str(ex)[:80]})")
+                while remain > 0:
+                    time.sleep(min(remain, 30))
+                    remain = release_epoch + off - server_now()
+                m = make_client().matrix(date)
+                now_s = server_now()
+                snipe.append_jsonl(paths["timeline"], snipe.timeline_entry(
+                    snipe.matrix_cells(m), hours, now_s, now_s - release_epoch, "post"))
+                snipe.write_report(paths["report"], date, hours, cfg.get("venue"),
+                                   snipe.read_jsonl(paths["timeline"]), release)
+                log(f"[取证] 放场后 {snipe.fmt_elapsed(off)}快照:目标区[{hours}] "
+                    f"{snipe.zone_summary(hours, m)}")
+            except Exception as ex:
+                log(f"[取证] 放场后 {snipe.fmt_elapsed(off)}快照失败({str(ex)[:80]})")
+    finally:
+        snipe.keep_awake(False)
 
 
 def start_post_monitor(date, hours, cfg, release_epoch, release, make_client):
@@ -356,6 +361,7 @@ def start_post_monitor(date, hours, cfg, release_epoch, release, make_client):
 
 def worker(cfg, date, accs, hours):
     try:
+        snipe.keep_awake()  # 等待/抢场期间别让电脑睡过去(本线程结束自动解除)
         clients = {}
         for acc in accs:
             try:
@@ -466,7 +472,7 @@ def worker(cfg, date, accs, hours):
         unknowns = []  # 下单超时、状态待核对的号(可能已锁场,不再对它下单)
         pending = [a for a in accs if a["name"] in clients]
         last_zone = None  # 目标区态势时间线(抢场即取证):变化才打一行
-        last_summ, first = None, True
+        last_summ, first, last_round_log = None, True, 0.0
         while time.time() - t0 < 120 and pending and not STOP.is_set():
             try:
                 m = wx_main().matrix(date)
@@ -536,7 +542,9 @@ def worker(cfg, date, accs, hours):
                     else:
                         log(f"{name} 请求异常({hs} {field}): {resp},换下一个")
             if pending:
-                log("本轮未全成,0.8s后重拉矩阵")
+                if time.time() - last_round_log >= 15:  # 空转时 15 秒打一行,别把日志刷满
+                    last_round_log = time.time()
+                    log(f"本轮未全成(已 {time.time() - t0:.0f}s / 120s),0.8s后重拉矩阵")
                 STOP.wait(0.8)
         publish(done, unknowns)
         start_post_monitor(date, hours, cfg, release_epoch, release, wx_main)

@@ -32,6 +32,19 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
       "XWEB/25799 miniProgram/wxd1be887d68ac1b15")
 
 
+def keep_awake(on: bool = True) -> None:
+    """干活期间阻止系统自动睡眠(不点亮屏幕)。ES_CONTINUOUS 在调用线程存活期间一直有效,
+    线程结束自动失效。2026-12-09 教训:电源计划"接通电源 5 分钟不动就进入待机",8:52 电脑睡着了,
+    9:00 放场那刻没人盯,首帧晚了 186 秒。非 Windows 上是空操作。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x00000001 if on else 0))
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- 客户端
 
 class Wesais:
@@ -547,6 +560,7 @@ def cmd_check(cfg):
 
 
 def cmd_snipe(cfg):
+    keep_awake()  # 等放场、下单期间别让电脑睡(本进程退出自动解除)
     wx = Wesais(cfg)
     want = (cfg.get("mission") or {}).get("wants", [{}])[0]
     hours = want.get("hours", "09:00-12:00")

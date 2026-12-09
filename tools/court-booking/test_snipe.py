@@ -505,6 +505,24 @@ def test_court_grid():
     print("[OK] 逐场状态表:锁/假/可/占/·,场地按号数排")
 
 
+def test_keep_awake():
+    """阻止系统睡眠:Windows 上开 = ES_CONTINUOUS|ES_SYSTEM_REQUIRED(0x80000001),关 = 0x80000000"""
+    if sys.platform != "win32":
+        print("[跳过] keep_awake: 非 Windows")
+        return
+    import ctypes
+    calls = []
+    orig = ctypes.windll.kernel32.SetThreadExecutionState
+    ctypes.windll.kernel32.SetThreadExecutionState = lambda flags: calls.append(flags) or 0
+    try:
+        snipe.keep_awake(True)
+        snipe.keep_awake(False)
+    finally:
+        ctypes.windll.kernel32.SetThreadExecutionState = orig
+    assert calls == [0x80000001, 0x80000000], calls
+    print("[OK] keep_awake: 开/关的标志位正确(测试里不打真 API)")
+
+
 class FakeClock:
     """可拨的钟:sleep 直接推进,不真等"""
 
@@ -588,6 +606,7 @@ if __name__ == "__main__":
     test_cmd_check_without_mission()
     test_evidence_cells_and_summary()
     test_court_grid()
+    test_keep_awake()
     test_first_frame_and_report()
     test_observe_records_evidence()
     print("\n全部通过 ✓")

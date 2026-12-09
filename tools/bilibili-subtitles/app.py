@@ -799,6 +799,19 @@ def _persist(batch: batch_core.Batch) -> None:
         batch_core.save_batch(batch, BATCH_DIR)
 
 
+def _keep_awake(on: bool = True) -> None:
+    """批量线程存活期间阻止系统自动睡眠(不点亮屏幕)。ES_CONTINUOUS 在调用线程存活期间有效,
+    线程结束自动失效。2026-12-08/09 教训:电源计划"接通电源 5 分钟不动就进入待机",一夜之间批量
+    被反复睡眠打断,86 分钟音频的转写 wall clock 走了 14 小时(真正在算的只有约 1 小时)。非 Windows 空操作。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x00000001 if on else 0))
+    except Exception:
+        pass
+
+
 def _start_batch_thread(batch: batch_core.Batch) -> bool:
     with _batch_lock:
         thread = BATCH_THREADS.get(batch.batch_id)
@@ -819,14 +832,13 @@ def _start_batch_thread(batch: batch_core.Batch) -> bool:
                 BATCH_JOBS[key] = job
             return key
 
-        thread = Thread(
-            target=batch_core.run_batch,
-            args=(batch,),
-            kwargs={"pipeline": _pipeline, "job_factory": _job_factory,
-                    "sleep": time.sleep, "on_persist": _persist,
-                    "should_stop": lambda: batch.batch_id in _BATCH_CANCELLED},
-            daemon=True,
-        )
+        def _run_batch():
+            _keep_awake()  # 批量跑着的时候别让电脑睡(线程结束自动解除)
+            batch_core.run_batch(
+                batch, pipeline=_pipeline, job_factory=_job_factory, sleep=time.sleep,
+                on_persist=_persist, should_stop=lambda: batch.batch_id in _BATCH_CANCELLED)
+
+        thread = Thread(target=_run_batch, daemon=True)
         BATCH_THREADS[batch.batch_id] = thread
     thread.start()
     return True

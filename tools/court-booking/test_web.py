@@ -366,6 +366,27 @@ def test_post_monitor_snapshots():
     print("[OK] 取证:抢完后台定点续拍(1/3/5/10/15/20/30 分钟),时间线与报告同步")
 
 
+def test_keep_awake_during_run():
+    """抢场线程起跑即阻止系统睡眠(线程结束自动解除);定点快照线程开头开、结尾关"""
+    h = Harness(mk_cfg(("A",)))
+    try:
+        calls = []
+        orig = snipe.keep_awake
+        snipe.keep_awake = lambda on=True: calls.append(on)
+        try:
+            h.start()
+            h.join()
+            web.POST_SNAPSHOT_S = (0,)
+            web.post_monitor(DATE, "09:00-12:00", h.cfg, time.time(), None,
+                             lambda: web.client_of(h.cfg, h.cfg["accounts"][0]))
+        finally:
+            snipe.keep_awake = orig
+        assert calls == [True, True, False], calls
+    finally:
+        h.close()
+    print("[OK] 抢场/定点快照期间阻止电脑睡眠(8:52 睡着错过放场的教训)")
+
+
 def test_post_monitor_started_after_release():
     """走过"等待→放场"的抢场,收尾时会起后台定点快照线程"""
     h = Harness(mk_cfg(("A",)))
@@ -415,6 +436,7 @@ if __name__ == "__main__":
     test_evidence_weekend_locked_morning()
     test_timeline_records_changes()
     test_post_monitor_snapshots()
+    test_keep_awake_during_run()
     test_post_monitor_started_after_release()
     test_page_ids_exist()
     print("\n全部通过 ✓")
