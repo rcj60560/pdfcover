@@ -179,6 +179,8 @@ def run_align(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
         try:
             return run_via_api(prompt, timeout)
         except RuntimeError as exc:
+            if "HTTP 429" in str(exc):
+                raise  # 网关限额/限流:命令行通道走的是同一个账号,只会白等几分钟;立刻把"几点恢复"告诉用户
             errors.append(f"HTTP 直连:{exc}")
             if mode == "api":
                 raise
@@ -195,6 +197,127 @@ def run_align(prompt: str, timeout: int = ALIGN_TIMEOUT_SECONDS) -> str:
         except RuntimeError as exc:
             errors.append(f"claude 进程内:{exc}")
     raise RuntimeError(" | ".join(errors) or f"未知 BILISUB_ALIGN_MODE={mode!r}")
+
+
+# ---- 长集分段排版(2026-12-10) ----
+# 787 块的长集一次排不完:实测 effort=low 也会把 32000 的输出额度全花在思考上(stop_reason=max_tokens、
+# 正文 0 字、耗时 438 秒),页面再自动重排 3 次,把网关的 5 小时额度烧光。所以超过 ALIGN_SINGLE_MAX_ROWS 块
+# 就分段:先让模型给每个分段边界摘一句"锚文本"在译文里定位切点,再逐段排版(每段 ≤ ALIGN_SEGMENT_ROWS 块),
+# 每段照常校验段数与结尾,最后拼回整集。
+ALIGN_SINGLE_MAX_ROWS = int(os.environ.get("BILISUB_ALIGN_SINGLE_MAX", "450") or 450)
+ALIGN_SEGMENT_ROWS = int(os.environ.get("BILISUB_ALIGN_SEGMENT_ROWS", "250") or 250)
+
+_CUT_PROMPT_TEMPLATE = """你是双语字幕排版器的切点定位器。整段中文译文是按英文字幕块的顺序翻译的，现在要把字幕块分成几段分别排版，需要知道每个边界在译文里的位置。
+
+下面每个边界给出了边界块前后的英文字幕块（带编号）。对每个边界：找出边界块（编号见每个边界的说明）对应的中文的**结尾处**，从译文里原样摘出结尾处连续的 8～12 个字作为「锚文本」。锚文本必须逐字取自译文、连续不断，紧跟在它后面的译文就是下一块的开头。
+
+{boundaries}
+
+整段中文译文：
+{chinese}
+
+输出格式：每行一个，写成「边界块编号|锚文本」，例如「250|这就是今天的家庭作业」。只输出这些行，不要解释、不要别的内容。
+"""
+
+
+def build_cut_prompt(rows: Sequence[core.BilingualRow], chinese: str, boundaries: list[int]) -> str:
+    parts = []
+    for boundary in boundaries:  # boundary = 前一段最后一块的编号(1 起)
+        context = "\n".join(f"[{index + 1:03d}] {rows[index].english}"
+                            for index in range(max(0, boundary - 3), min(len(rows), boundary + 2)))
+        parts.append(f"边界块编号 {boundary:03d}（第 {boundary} 块是前一段的最后一块，第 {boundary + 1} 块是后一段的第一块）：\n{context}")
+    return _CUT_PROMPT_TEMPLATE.format(boundaries="\n\n".join(parts), chinese=chinese.strip())
+
+
+def parse_cut_anchors(output: str) -> dict[int, str]:
+    """切点定位器的输出 → {边界块编号: 锚文本}；每行「编号|锚文本」（竖线/冒号、方括号都容错）。"""
+    anchors: dict[int, str] = {}
+    for line in (output or "").splitlines():
+        match = re.match(r"\s*\[?(\d+)\]?\s*[|｜:：]\s*(.+?)\s*$", line)
+        if match:
+            anchors[int(match.group(1))] = match.group(2).strip()
+    return anchors
+
+
+def _normalized_with_index(text: str) -> tuple[str, list[int]]:
+    """去掉标点空白后的串 + 每个保留字符在原串里的下标（把匹配位置映射回原文用）。"""
+    chars, index = [], []
+    for position, char in enumerate(text):
+        if not _PUNCT_RE.fullmatch(char):
+            chars.append(char)
+            index.append(position)
+    return "".join(chars), index
+
+
+def find_cut_positions(chinese: str, anchors: dict[int, str], boundaries: list[int]) -> list[int]:
+    """把各边界的锚文本按顺序在译文里定位 → 每个边界在原文里的切割下标（切在锚文本之后）。
+    锚文本整句找不到时退一步只用它末尾 6 个有效字符（容错改标点/错字）；还找不到抛 ValueError。"""
+    normalized, index = _normalized_with_index(chinese)
+    positions: list[int] = []
+    search_from = 0
+    for boundary in boundaries:
+        anchor = (anchors.get(boundary) or "").strip()
+        needle = _normalized_with_index(anchor)[0]
+        hit = None
+        for candidate in ([needle, needle[-6:]] if len(needle) > 6 else [needle]):
+            if not candidate:
+                continue
+            at = normalized.find(candidate, search_from)
+            if at >= 0:
+                hit = (at + len(candidate), index[at], index[at + len(candidate) - 1] + 1)
+                break
+        if hit is None:
+            raise ValueError(f"边界 {boundary} 的锚文本在译文里找不到：「{anchor[-14:]}」")
+        search_from = hit[0]
+        cut = hit[2]
+        while cut < len(chinese) and _PUNCT_RE.fullmatch(chinese[cut]):
+            cut += 1  # 锚后面紧跟的句号/引号/换行归前一段(比对时忽略了标点,切点要补回去)
+        positions.append(cut)
+    return positions
+
+
+def locate_cuts(rows: Sequence[core.BilingualRow], chinese: str, boundaries: list[int],
+                run=None, attempts: int = 2) -> list[int]:
+    """让模型给每个分段边界摘锚文本，再在译文里定位成切点。定位不成重试，仍不成给出可读的失败原因。"""
+    runner = run or run_align
+    problem = ""
+    for _ in range(max(1, attempts)):
+        anchors = parse_cut_anchors(runner(build_cut_prompt(rows, chinese, boundaries)))
+        missing = [boundary for boundary in boundaries if boundary not in anchors]
+        if missing:
+            problem = f"切点定位器没有给出边界 {missing} 的锚文本"
+            continue
+        try:
+            return find_cut_positions(chinese, anchors, boundaries)
+        except ValueError as exc:
+            problem = str(exc)
+    raise RuntimeError(f"长集分段定位失败：{problem}（已重试 {attempts} 次）。请再点一次排版")
+
+
+def align_in_segments(rows: Sequence[core.BilingualRow], chinese: str, run=None, locate=None,
+                      attempts: int = 3, segment_rows: int | None = None) -> list[str]:
+    """长集分段排版：定位切点 → 逐段排版（每段校验段数与结尾，不对就重排）→ 拼回整集。
+    返回与 rows 等长的中文块列表。"""
+    runner = run or run_align
+    segment_rows = segment_rows or ALIGN_SEGMENT_ROWS
+    boundaries = list(range(segment_rows, len(rows), segment_rows))
+    cuts = (locate or locate_cuts)(rows, chinese, boundaries, run=runner)  # 定位与排版用同一个执行器(测试里都是假的)
+    edges = [0, *cuts, len(chinese)]
+    starts = [0, *boundaries]
+    chunks: list[str] = []
+    for number, (low, high, first, last) in enumerate(zip(edges, edges[1:], starts, [*boundaries, len(rows)]), 1):
+        piece = chinese[low:high].strip()
+        problem = ""
+        for _ in range(max(1, attempts)):
+            pieces = core.split_aligned_chinese(runner(build_align_prompt(rows[first:last], piece)))
+            problem = validate_alignment(pieces, last - first, piece)
+            if problem is None:
+                chunks.extend(pieces)
+                break
+        if problem:
+            raise RuntimeError(
+                f"第 {number} 段（第 {first + 1}–{last} 块）排版失败：{problem}（已自动重排 {attempts} 次）。请再点一次排版")
+    return chunks
 
 
 # ---- HTTP 直连(2026-12-01) ----

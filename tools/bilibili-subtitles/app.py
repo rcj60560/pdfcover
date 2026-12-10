@@ -699,6 +699,7 @@ def auto_align(job_id: str):
     """页面一键排版：无头 claude 切分 → 段数校验 → 回填，全程不离开页面。
 
     段数不等或最后一句被截断(2026-12-01 实测约三成概率,长集更甚)不立刻报错,自动重排,最多 ALIGN_ATTEMPTS 次。
+    超过 ALIGN_SINGLE_MAX_ROWS 块的长集走分段排版(先定位切点,再逐段排,见 alignment_agent.align_in_segments)。
     """
     try:
         job = _job_or_error(job_id)
@@ -712,6 +713,20 @@ def auto_align(job_id: str):
     if not text:
         return jsonify(ok=False, error="粘贴内容为空，请先复制词典译文"), 400
     job.raw_chinese = text  # 同时留底，CC 兜底通道（align/latest）可用
+    if len(rows) > alignment_agent.ALIGN_SINGLE_MAX_ROWS:
+        # 长集一次排不完(输出额度全被思考吃掉,2026-12-10 实测):分段定位切点、逐段排版
+        try:
+            chunks = alignment_agent.align_in_segments(rows, text, RUN_ALIGN, attempts=ALIGN_ATTEMPTS)
+        except RuntimeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        job.rows = [replace(row, chinese=chunk) for row, chunk in zip(rows, chunks, strict=True)]
+        job.chinese_label = "欧路词典对照"
+        return jsonify(
+            ok=True,
+            rows=[row.public_dict() for row in job.rows],
+            count=len(job.rows),
+            notice="长集分段排版完成，「下载 Markdown」即为最终双语稿。",
+        )
     prompt = alignment_agent.build_align_prompt(rows, text)
     problem = ""
     for attempt in range(ALIGN_ATTEMPTS):

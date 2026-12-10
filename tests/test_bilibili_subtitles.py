@@ -495,6 +495,140 @@ def test_generate_rows_cancels_at_stage_boundary_when_batch_deleted(monkeypatch,
     assert state["downloaded"] == 1
 
 
+def _long_episode(count):
+    """合成一集:第 i 块英文 "Sentence number i here."、中文 "第i句。"——逐块中文已知,用来验证分段排版能原样拼回。"""
+    rows = [core.BilingualRow(float(i), float(i + 1), f"Sentence number {i + 1} here.", "") for i in range(count)]
+    return rows, [f"第{i + 1}句。" for i in range(count)]
+
+
+def _fake_runner_for(per_row):
+    """假的排版器:从提示词里认出"这是切点定位还是第几段的排版",按已知的逐块中文作答;
+    spans 记录每次排版调用覆盖的块范围(1 起,含首尾),供断言分段确实发生了。"""
+    import re as _re
+
+    def run(prompt, timeout=None):
+        boundaries = [int(b) for b in _re.findall(r"边界块编号 (\d+)", prompt)]
+        if boundaries:
+            run.pending = list(zip([0, *boundaries], [*boundaries, len(per_row)]))
+            return "\n".join(f"{b}|{per_row[b - 1]}" for b in boundaries)
+        count = int(_re.search(r"共 (\d+) 个英文字幕块", prompt).group(1))
+        first, last = run.pending.pop(0)  # 每段提示词里的块编号都从 [001] 起,只能按调用顺序认段
+        assert last - first == count
+        run.spans.append((first + 1, last))
+        return "\n\n".join(per_row[first:last])
+
+    run.spans = []
+    run.pending = []
+    return run
+
+
+def test_align_in_segments_locates_cuts_then_aligns_each_piece():
+    """长集分段排版:620 块 → 切点定位(1 次小请求)+ 每段 ≤250 块各排一次 → 拼回与逐块中文完全一致。"""
+    import alignment_agent
+
+    rows, per_row = _long_episode(620)
+    run = _fake_runner_for(per_row)
+    chunks = alignment_agent.align_in_segments(rows, "".join(per_row), run=run, attempts=2)
+
+    assert chunks == per_row
+    assert run.spans == [(1, 250), (251, 500), (501, 620)]  # 787 块那种一次排不完的长集,拆成三段
+    # 定位器摘的是该块中文的末尾 → 切点正好落在句子边界上(句号归前一段)
+    text = "".join(per_row)
+    assert alignment_agent.find_cut_positions(
+        text, {250: per_row[249], 500: per_row[499]}, [250, 500]) == [
+        sum(len(x) for x in per_row[:250]), sum(len(x) for x in per_row[:500])]
+
+
+def test_find_cut_positions_tolerates_punctuation_and_refuses_unknown_anchor():
+    """锚文本比对忽略标点;整句找不到时退一步只用末尾 6 个有效字符;还找不到、或出现在上一个切点之前 → 报错。"""
+    import alignment_agent
+
+    text = "今天讲第一课。好，然后是第二课，对吧？最后第三课！"
+    # 模型把锚文本的标点改了(「对吧。」):仍定位到"吧"之后,紧跟的问号归前一段 → 正好切在"最后"之前
+    assert alignment_agent.find_cut_positions(text, {2: "第二课，对吧。"}, [2]) == [text.index("最后")]
+    # 锚文本开头多了译文里没有的字:整句匹配不上,用末尾 6 个有效字符"第二课对吧"兜住
+    assert alignment_agent.find_cut_positions(text, {2: "首先是第二课，对吧"}, [2]) == [text.index("最后")]
+    with pytest.raises(ValueError, match="边界 2 的锚文本在译文里找不到"):
+        alignment_agent.find_cut_positions(text, {2: "完全不存在的锚文本内容"}, [2])
+    with pytest.raises(ValueError, match="找不到"):  # 第二个边界的锚只出现在第一个切点之前 → 顺序不对,不接受
+        alignment_agent.find_cut_positions("一。二。三。四。", {1: "二", 3: "一"}, [1, 3])
+    assert alignment_agent.parse_cut_anchors("250|这是今天的家庭作业\n[500]｜下一次见\n500：重复也算\n废话一行") == {
+        250: "这是今天的家庭作业", 500: "重复也算"}
+
+
+def test_align_in_segments_reports_unlocatable_cut_and_bad_segment():
+    import alignment_agent
+
+    rows, per_row = _long_episode(620)
+    good = _fake_runner_for(per_row)
+
+    def runner_with_bad_anchor(prompt, timeout=None):  # 定位器对两个边界给的锚都是译文里没有的话
+        return "250|找不到的锚文本\n500|另一段不存在的锚" if "切点定位器" in prompt else good(prompt)
+
+    with pytest.raises(RuntimeError, match="长集分段定位失败.*锚文本在译文里找不到.*已重试 2 次"):
+        alignment_agent.align_in_segments(rows, "".join(per_row), run=runner_with_bad_anchor, attempts=2)
+    assert good.spans == []  # 切点没定位成,一段都不该排
+
+    import re as _re
+    align_calls = []
+
+    def runner_with_bad_second_segment(prompt, timeout=None):  # 第 251 块开头的那一段每次都少一块
+        boundaries = [int(b) for b in _re.findall(r"边界块编号 (\d+)", prompt)]
+        if boundaries:
+            return "\n".join(f"{b}|{per_row[b - 1]}" for b in boundaries)
+        count = int(_re.search(r"共 (\d+) 个英文字幕块", prompt).group(1))
+        first = int(_re.search(r"第(\d+)句", prompt).group(1))  # 这一段译文从"第几句"开始
+        align_calls.append(first)
+        output = "\n\n".join(per_row[first - 1:first - 1 + count])
+        return output.rsplit("\n\n", 1)[0] if first == 251 else output
+
+    with pytest.raises(RuntimeError, match=r"第 2 段（第 251–500 块）排版失败.*模型返回 249 段.*已自动重排 2 次"):
+        alignment_agent.align_in_segments(rows, "".join(per_row), run=runner_with_bad_second_segment, attempts=2)
+    assert align_calls == [1, 251, 251]  # 第 1 段排 1 次;第 2 段重排 2 次仍少一块;第 3 段没轮到
+
+
+def test_auto_align_segments_long_episodes(monkeypatch):
+    """页面一键排版:超过单次上限的长集自动分段,结果照常回填到每一行。"""
+    import alignment_agent
+
+    web = _load_web()
+    monkeypatch.setattr(web, "ALIGN_ATTEMPTS", 2)
+    monkeypatch.setattr(alignment_agent, "ALIGN_SINGLE_MAX_ROWS", 3)
+    monkeypatch.setattr(alignment_agent, "ALIGN_SEGMENT_ROWS", 2)
+    rows, per_row = _long_episode(5)
+    job = web.Job(video=_no_track_video())
+    job.rows = rows
+    job_id = web.jobs.put(job)
+    run = _fake_runner_for(per_row)
+    monkeypatch.setattr(web, "RUN_ALIGN", run)
+
+    response = web.app.test_client().post(f"/api/jobs/{job_id}/auto-align", json={"text": "".join(per_row)})
+
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["count"] == 5 and "长集分段排版完成" in response.get_json()["notice"]
+    assert [row.chinese for row in web.jobs.get(job_id).rows] == per_row
+    assert run.spans == [(1, 2), (3, 4), (5, 5)]
+
+
+def test_run_align_fails_fast_on_gateway_429(monkeypatch):
+    """网关 429(额度用完/限流):立刻把原因抛给页面,不再回退到命令行通道白等几分钟(2026-12-09 的"没动静")。"""
+    import alignment_agent
+
+    fallbacks = []
+
+    def quota(prompt, timeout):
+        raise RuntimeError("模型网关返回 HTTP 429:{\"error\":{\"message\":\"[1308][已达到 5 小时使用上限，18:28 后可继续使用。]\"}}")
+
+    monkeypatch.setattr(alignment_agent, "run_via_api", quota)
+    monkeypatch.setattr(alignment_agent, "run_in_worker", lambda prompt, timeout: fallbacks.append("worker"))
+    monkeypatch.setattr(alignment_agent, "run_claude_align", lambda prompt, timeout: fallbacks.append("inline"))
+    monkeypatch.delenv("BILISUB_ALIGN_MODE", raising=False)
+
+    with pytest.raises(RuntimeError, match="HTTP 429.*18:28 后可继续使用"):
+        alignment_agent.run_align("p")
+    assert fallbacks == []
+
+
 def test_download_audio_raises_last_network_error_after_max_attempts(monkeypatch, tmp_path):
     import types
 
