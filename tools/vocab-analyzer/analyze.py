@@ -29,7 +29,7 @@ def lookup_ecdict(words: set[str], db_path: Path = _EC_DICT_PATH) -> dict[str, d
         return {}
     wanted = sorted(set(words))
     out: dict[str, dict] = {}
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         for i in range(0, len(wanted), 400):
             chunk = wanted[i:i + 400]
@@ -117,16 +117,13 @@ def analyze(text: str, *, ecdict: dict[str, dict] | None = None, preheat_rank: i
     # 原形级聚合:count(按 token 列表计数,lemma_map 是去重的 dict)/ 原形条目(优先原形自身)
     counts = Counter(lemma_map[t] for t in tokens)
     lemma_entry: dict[str, dict] = {}
+    forms: dict[str, list[str]] = {}
     for t, lemma in lemma_map.items():
+        forms.setdefault(lemma, []).append(t)
         if lemma in ecdict:
             lemma_entry[lemma] = ecdict[lemma]
         elif lemma not in lemma_entry and t in ecdict:
             lemma_entry[lemma] = ecdict[t]
-    # 原形本身可能也在 ecdict 里(输入里就有原形),统一补查一次
-    missing = {l for l in counts if l not in lemma_entry}
-    if missing and ecdict is not None:
-        # 测试注入的 ecdict 是完整字典,不再查库;生产路径由调用方保证已 lookup
-        pass
     known = known or {}
     words = []
     for lemma, cnt in counts.items():
@@ -143,7 +140,7 @@ def analyze(text: str, *, ecdict: dict[str, dict] | None = None, preheat_rank: i
             "lemma": lemma, "count": cnt, "rank": rank, "bucket": bucket, "status": status,
             "phon": entry.get("phon", ""), "translation": entry.get("translation", ""),
             "pos": entry.get("pos", ""), "tag": entry.get("tag", ""),
-            "forms": sorted({t for t, l in lemma_map.items() if l == lemma}),
+            "forms": sorted(forms[lemma]),
         })
     # 学习标签排序:status 权重(new/learning 在前) → rank 升序(None 最后) → count 降序
     weight = {"learning": 0, "new": 1, "skipped": 2, "known": 3}

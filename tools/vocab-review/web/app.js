@@ -1,7 +1,7 @@
 /** vocab-review 复习页:加载词库 → 建队列 → 卡片流(直显/判定/发音/回看)+ 统计报表 + 词库总览 + 设置抽屉。纯逻辑在 core.js。 */
 import {
   newState, answerYes, answerNo, buildQueue,
-  mergeImport, loadState, saveState, exportPayload, logJudge, summarize, wordGroups,
+  mergeImport, loadState, saveState, exportPayload, logJudge, summarize, wordGroups, recordFirstReview,
   STORAGE_KEY,
 } from "./core.js";
 
@@ -11,6 +11,7 @@ const $ = (id) => document.getElementById(id);
 /* ---------- 全局状态 ---------- */
 let vocab = null;            // vocab.json 全文
 let vocabIndex = new Map();  // w → 词条
+const localReview = location.pathname.startsWith("/review/");
 let box = null;              // 进度盒 {states, meta}
 let settings = { dailyLimit: 20, autoSpeak: true, accent: "us", cloudSync: true };
 let queue = [];              // 今日队列(队首 = 当前卡)
@@ -23,6 +24,7 @@ let statsOpen = false;       // 统计报表是否打开
 let listOpen = false;        // 词库总览是否打开
 let listFilter = { q: "", status: "all" };  // 总览筛选:搜索串 + 状态(默认全部)
 const classified = new Set(); // 已计数的词(不认识的卡重现时不重复计数)
+const retried = new Set();
 let toastTimer = 0;
 
 const canSpeak = typeof window !== "undefined" && "speechSynthesis" in window;
@@ -124,7 +126,7 @@ function remoteNewer(remote) {
 }
 
 async function syncPull(manual = false) {
-  if (settings.cloudSync === false) return false;
+  if (localReview || settings.cloudSync === false) return false;
   try {
     const res = await fetch(SYNC_URL);
     const remote = await res.json();
@@ -143,7 +145,7 @@ async function syncPull(manual = false) {
 }
 
 function syncPush(manual = false) {
-  if (settings.cloudSync === false) return;
+  if (localReview || settings.cloudSync === false) return;
   box.meta.savedAt = Date.now();
   saveState(box);
   const payload = JSON.stringify({ states: box.states, meta: box.meta });
@@ -274,7 +276,9 @@ function renderCard() {
   const exs = $("exs");
   exs.textContent = "";
   cardEnrich = swapEnrich(cardEnrich, item, exs); // 英英/短语增强层:插在释义与例句之间
-  for (const sent of (item.sents || []).slice(0, 2)) {
+  const examples = item.sents || [];
+  const sources = localReview ? [...new Map(examples.map((s) => [s.from, s])).values()] : examples;
+  for (const sent of sources.slice(0, 2)) {
     const ex = document.createElement("div");
     ex.className = "ex";
     const p = document.createElement("p");
@@ -301,14 +305,19 @@ function judge(yes) {
   if (viewIndex !== 0 || !queue.length) return;
   const w = queue.shift(); // 当前卡出队
   const now = Date.now();
-  if (!classified.has(w)) { classified.add(w); hasState(w) ? reviewed++ : fresh++; }
+  const isNew = !hasState(w);
+  if (!classified.has(w)) { classified.add(w); isNew ? fresh++ : reviewed++; }
+  if (isNew) box.meta = recordFirstReview(box.meta, now);
   box.meta = logJudge(box.meta, now, yes); // 每次判定记账(当日/累计/趋势)
-  const next = (yes ? answerYes : answerNo)(box.states[w] || newState(), now);
+  const next = (yes ? answerYes : answerNo)(isNew ? newState() : box.states[w], now);
   box.states[w] = next;
   saveState(box); // 判定即落盘
   schedulePush(); // 防抖推云
   if (next.g) toast(`🎓 ${w} 毕业!`); // 队列里的词必非毕业态,next.g 即刚毕业
-  if (!yes) queue.splice(Math.min(10, queue.length), 0, w); // 隔 10 张重现,至多插到队尾
+  if (!yes && queue.length && !retried.has(w)) {
+    retried.add(w);
+    queue.splice(Math.min(10, queue.length), 0, w);
+  }
   history.push(w);
   judged++;
   render();
@@ -345,7 +354,7 @@ let searchQ = "";
 const SEARCH_MAX = 30;
 
 function statusOf(w) {
-  const s = box.states[w];
+  const s = hasState(w) ? box.states[w] : undefined;
   return s ? (s.g ? "done" : "learning") : "fresh";
 }
 
@@ -407,7 +416,8 @@ function openDetail(w) {
   const exs = $("dvExs");
   exs.textContent = "";
   detailEnrich = swapEnrich(detailEnrich, item, exs); // 英英/短语增强层:插在释义与例句之间
-  for (const sent of (item.sents || []).slice(0, 2)) {
+  const detailExamples = item.sents || [];
+  for (const sent of localReview ? detailExamples : detailExamples.slice(0, 2)) {
     const ex = document.createElement("div");
     ex.className = "ex";
     const p = document.createElement("p");
@@ -419,7 +429,7 @@ function openDetail(w) {
     exs.append(ex);
   }
   appendYdSents(exs, item, w);                          // 有道例句:接在语料例句之后
-  const s = box.states[w];
+  const s = hasState(w) ? box.states[w] : undefined;
   const statusLine = s ? (s.g ? "🎓 已毕业" : `学习中 · 下次复习 ${new Date(s.due).toLocaleDateString("zh-CN")}`)
     : "未开始";
   $("dvStatus").textContent = statusLine;
@@ -443,7 +453,9 @@ function hideCardArea() {
 
 function showDone() {
   hideCardArea();
-  $("doneCount").textContent = `复习 ${reviewed} · 新词 ${fresh}`;
+  const now = Date.now();
+  const later = vocab.words.filter(({ w }) => hasState(w) && box.states[w].i === 0 && box.states[w].due > now).length;
+  $("doneCount").textContent = `复习 ${reviewed} · 新词 ${fresh}${later ? ` · ${later} 个词稍后再练` : ""}`;
   // 词池里还有未发出的新词时才提供「继续复习」
   const issued = Object.keys(box.states).length;
   $("doneMore").hidden = vocab.words.length - issued <= 0;
@@ -600,19 +612,18 @@ function closeOverlays() {
 function rebuildQueue() {
   const now = Date.now();
   const words = vocab.words.map((x) => x.w);
-  const { queue: q, newToday } = buildQueue(words, box.states, now, settings.dailyLimit, box.meta);
+  const { queue: q } = buildQueue(words, box.states, now, settings.dailyLimit, box.meta);
   queue = q;
   judged = 0; reviewed = 0; fresh = 0;
   classified.clear();
+  retried.clear();
   history = []; viewIndex = 0;
-  // 当日新词发放数落库:同一天重复打开不会超额再发新词(保留 meta 既有字段,统计日志不清)
-  box.meta = { ...box.meta, lastNewDate: new Date(now).toDateString(), lastNewCount: newToday };
-  saveState(box);
 }
 
 /* ---------- 启动 ---------- */
 async function init() {
   settings = loadSettings();
+  if (localReview) $("cloudSyncField").hidden = true;
   $("dailyLimit").value = String(settings.dailyLimit);
   $("autoSpeak").checked = settings.autoSpeak;
   $("accentUk").classList.toggle("on", settings.accent === "uk");
@@ -623,7 +634,7 @@ async function init() {
 
   let data;
   try {
-    const res = await fetch("vocab.json");
+    const res = await fetch("vocab.json", localReview ? { cache: "no-store" } : undefined);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     data = await res.json();
   } catch {
@@ -668,16 +679,10 @@ $("lvChips").addEventListener("click", (e) => {
   renderList();
 });
 $("doneMore").addEventListener("click", () => {
-  // 显式点击=用户意图,直接追加一批未发出的新词,不受「今日已发」扣减影响(那套上限只管自动发放);
-  // 发放数照常记账,明日自动发放不会超发
-  const now = Date.now();
+  // 用户可主动追加一批，配额在实际判定时记账。
   const batch = vocab.words.map((x) => x.w).filter((w) => !hasState(w)).slice(0, settings.dailyLimit);
   if (!batch.length) return;
   queue.push(...batch);
-  const today = new Date(now).toDateString();
-  if (box.meta.lastNewDate === today) box.meta.lastNewCount += batch.length;
-  else { box.meta.lastNewDate = today; box.meta.lastNewCount = batch.length; }
-  saveState(box);
   render();
 });
 $("retry").addEventListener("click", () => location.reload());

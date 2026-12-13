@@ -22,15 +22,22 @@ export function endOfToday(now) {
 export function buildQueue(words, states, now, dailyLimit, meta) {
   const today = new Date(now).toDateString();
   const used = meta.lastNewDate === today ? meta.lastNewCount : 0;
+  const end = endOfToday(now);
   const review = [], fresh = [];
   for (const w of words) {
-    const s = states[w];
-    if (s && !s.g) { if (s.due <= endOfToday(now)) review.push([s.due, w]); }
+    const s = Object.hasOwn(states, w) ? states[w] : undefined;
+    if (s && !s.g) { if (s.due <= (s.i === 0 ? now : end)) review.push([s.due, w]); }
     else if (!s) fresh.push(w);
   }
   review.sort((a, b) => a[0] - b[0]);
   const newWords = fresh.slice(0, Math.max(0, dailyLimit - used));
   return { queue: [...review.map((x) => x[1]), ...newWords], newToday: used + newWords.length };
+}
+
+export function recordFirstReview(meta, now) {
+  const today = new Date(now).toDateString();
+  const used = meta.lastNewDate === today ? meta.lastNewCount : 0;
+  return { ...meta, lastNewDate: today, lastNewCount: used + 1 };
 }
 
 export const STORAGE_KEY = "vocab-review-state-v1";
@@ -55,7 +62,7 @@ export function wordGroups(words, states) {
   });
   const byLetter = new Map();
   all.forEach((x, i) => {
-    const s = st[x.w];
+    const s = Object.hasOwn(st, x.w) ? st[x.w] : undefined;
     const status = s ? (s.g ? "done" : "learning") : "fresh";
     counts[status] += 1;
     const first = x.w.charAt(0);
@@ -101,7 +108,7 @@ export function summarize(words, states, meta, vocabStats, now = Date.now()) {
   const st = states || {};
   let graduated = 0, learning = 0, notStarted = 0;
   for (const w of words) {
-    const s = st[w];
+    const s = Object.hasOwn(st, w) ? st[w] : undefined;
     if (s && s.g) graduated += 1;
     else if (s) learning += 1;      // 有状态 = 见过(判定过至少一次)
     else notStarted += 1;

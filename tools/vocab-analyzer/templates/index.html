@@ -14,17 +14,20 @@
     <span class="stat-pill learning" title="学习中">📖 <b id="c-learning">0</b></span>
     <span class="stat-pill skipped" title="已忽略">⊘ <b id="c-skipped">0</b></span>
     <span class="stat-pill total" title="总词数">/ <b id="c-total">0</b></span>
-    <button id="btn-back" class="ghost" hidden>← 新文本</button>
+    <a href="/review/" target="_blank" rel="noopener">我的复习</a>
+    <button id="btn-back" class="ghost" hidden>← 新文章</button>
   </div>
 </header>
 
 <!-- 态1:贴文本 -->
 <section id="input-view" class="input-view">
-  <h1>粘贴一段英文,看看哪些词值得学</h1>
-  <p class="muted">雅思真题、听力转写、文章 —— 贴进来,按全局词频排名筛出"高频但你不认识"的词。</p>
+  <h1>分析英文文章</h1>
+  <p class="muted">导入 Markdown 或粘贴英文。已标记的熟词会从候选词里收起。</p>
+  <label class="title-input">文章标题 <input id="article-title-input" maxlength="160" placeholder="选填，用于标注例句出处"></label>
   <textarea id="text-input" placeholder="Paste English text here…&#10;&#10;MR. JONES, of the Manor Farm, had locked the hen-houses for the night…"></textarea>
   <div class="input-actions">
     <button id="btn-analyze" class="primary">分析</button>
+    <label>导入 Markdown <input id="article-file" type="file" accept=".md,.markdown"></label>
     <label class="muted small">预热阈值(排名≤N 自动算认识):
       <input id="preheat" type="number" min="0" max="50000" step="100" value="1000" style="width:90px"></label>
   </div>
@@ -37,6 +40,8 @@
 <!-- 态2:左右分栏(模仿 LR) -->
 <main id="reader" class="reader" hidden>
   <section class="pane-text">
+    <h2 id="article-title"></h2>
+    <p id="dictionary-notice" class="muted" hidden>本机缺少 ECDICT 词典。当前可按手动标记筛词和导出。词频和释义需要将 stardict.db 放入项目的 tmp/ecdict/。</p>
     <div id="rich-text" class="rich-text"></div>
   </section>
   <aside class="pane-vocab">
@@ -46,6 +51,15 @@
       <button data-sort="count">出现次数</button>
       <button data-sort="alpha">A-Z</button>
     </div>
+    <section class="selection-bar" aria-label="生词批量操作">
+      <div><span id="candidate-count"></span> · <span id="selected-count"></span></div>
+      <button id="select-candidates" class="ghost">全选候选</button>
+      <button id="clear-selection" class="ghost">清空选择</button>
+      <button id="add-review" class="primary" disabled>加入复习</button>
+      <button id="export-anki" class="ghost" disabled>下载 Anki</button>
+      <button id="export-eudic" class="ghost" disabled>下载欧路词表</button>
+      <p id="selection-message" role="status"></p>
+    </section>
     <div id="vocab-list" class="vocab-list"></div>
   </aside>
 </main>

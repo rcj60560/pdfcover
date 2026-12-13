@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import sys
+import csv
+import importlib.util
+from io import StringIO
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -10,6 +14,63 @@ BASE = Path(__file__).parents[1] / "tools" / "vocab-analyzer"
 sys.path.insert(0, str(BASE))
 
 import analyze as az  # noqa: E402
+
+
+def test_article_review_and_export_workflow(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("vocab_analyzer_web_test", BASE / "app.py")
+    web = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(web)
+    texts = tmp_path / "texts"
+    texts.mkdir()
+    for name in ("KNOWN_PATH", "SETTINGS_PATH", "REVIEW_PATH"):
+        monkeypatch.setattr(web, name, tmp_path / f"{name}.json")
+    monkeypatch.setattr(web, "TEXTS_DIR", texts)
+    dictionary = tmp_path / "frequency # examples.db"
+    with sqlite3.connect(dictionary) as db:
+        db.execute("CREATE TABLE stardict (word, phonetic, translation, pos, bnc, frq, exchange, tag)")
+        db.executemany("INSERT INTO stardict VALUES (?, '', ?, '', ?, ?, ?, '')", [
+            ("run", "跑步", 450, 450, ""), ("ran", "跑步", 500, 500, "0:run"),
+            ("evidence", "证据", 2500, 2500, ""),
+        ])
+    lookup = az.lookup_ecdict
+    monkeypatch.setattr(az, "lookup_ecdict", lambda words: lookup(words, dictionary))
+    monkeypatch.setattr(web, "EC_DICT_PATH", dictionary)
+    client = web.app.test_client()
+    a = client.post("/api/analyze", json={
+        "title": "Section A", "markdown": True,
+        "text": "---\nauthor: metadata\n---\nThey ran and found **evidence**. [Evidence](https://example.com).\n```js\nignoredCode()\n```",
+    }).get_json()
+    assert a["dictionary_available"]
+    first = {w["lemma"]: w for w in a["words"]}
+    assert first["evidence"]["count"] == 2
+    assert first["run"]["status"] == "known"
+    assert not {"metadata", "ignoredcode", "example"}.intersection(first)
+    assert client.post("/api/mark", json={
+        "text_id": a["text_id"], "lemma": "run", "status": "unfamiliar",
+    }).get_json()["word"]["status"] == "new"
+    client.post("/api/mark", json={"text_id": a["text_id"], "lemma": "evidence", "status": "known"})
+
+    b = client.post("/api/analyze", json={
+        "title": "Section B", "text": "The children ran to collect the evidence.",
+    }).get_json()
+    second = {w["lemma"]: w for w in b["words"]}
+    assert second["run"]["status"] == "new"
+    assert second["evidence"]["status"] == "known"
+    path_a = f'/api/texts/{a["text_id"]}/selection/'
+    path_b = f'/api/texts/{b["text_id"]}/selection/'
+    selected = {"lemmas": ["run", "run"]}
+    for path in (path_a, path_b, path_a):
+        assert client.post(path + "review", json=selected).get_json()["count"] == 1
+    assert client.post(path_b + "review", json={"lemmas": ["alien"]}).status_code == 400
+    assert client.post(path_b + "eudic", json=selected).get_data(as_text=True) == "run\n"
+    anki = client.post(path_b + "anki", json=selected)
+    assert anki.status_code == 200
+    rows = list(csv.reader(StringIO(anki.get_data(as_text=True).split("\n", 3)[3]), delimiter="\t"))
+    assert rows == [["run", "跑步<br>The children ran to collect the evidence.<br>Section B"]]
+    pool = client.get("/review/vocab.json").get_json()["words"]
+    assert len(pool) == 1 and pool[0]["w"] == "run"
+    assert [s["from"] for s in pool[0]["sents"]] == ["Section A", "Section B"]
+    assert client.get("/review/").status_code == 200
 
 
 def test_tokenize_lowercases_and_keeps_apostrophes():

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { newState, answerYes, answerNo, buildQueue, endOfToday, mergeImport, logJudge, summarize, wordGroups } from "./core.js";
+import { newState, answerYes, answerNo, buildQueue, endOfToday, mergeImport, logJudge, summarize, wordGroups, recordFirstReview } from "./core.js";
 
 const DAY = 86400000;
 test("认识:间隔 1→3→×ease,连认4次毕业", () => {
@@ -38,6 +38,18 @@ test("队列:到期复习在前,新词受每日上限", () => {
 test("endOfToday 返回当天 24:00", () => {
   const t = new Date("2026-09-28T09:00:00").getTime();
   assert.equal(endOfToday(t), new Date("2026-09-28T23:59:59.999").getTime());
+});
+
+test("刷新后仍可复习未判定的新词，答错的词到期后再入队", () => {
+  const now = new Date("2026-09-28T09:00:00").getTime();
+  const words = ["evidence", "constructor"];
+  const untouched = { lastNewDate: "", lastNewCount: 0 };
+  assert.deepEqual(buildQueue(words, {}, now, 2, untouched).queue, words);
+  const attempted = recordFirstReview(untouched, now);
+  const states = { evidence: answerNo(newState(), now) };
+  assert.deepEqual(buildQueue(words, states, now, 2, attempted).queue, ["constructor"]);
+  assert.deepEqual(buildQueue(words, states, now + 600000, 2, attempted).queue, words);
+  assert.equal(untouched.lastNewCount, 0);
 });
 
 test("mergeImport 以导入为准且校验结构", () => {
